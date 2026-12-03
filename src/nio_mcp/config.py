@@ -50,6 +50,15 @@ class Settings(BaseSettings):
     backfill_pages_max: int = 10  # 0 = unlimited
     message_buffer_size: int = 500
     matrix_sync_timeout_ms: int = 30000
+    # Sync supervision: if the live sync loop makes no progress (no completed /sync
+    # response and no processed event) for this long, it is cancelled and restarted.
+    sync_stall_timeout_seconds: float = 180.0
+    # Cap for the exponential backoff between sync-loop restarts after a crash.
+    sync_restart_backoff_max_seconds: float = 300.0
+    # /health returns 503 once live sync has started and no sync progress has been
+    # seen for this long. Should be > sync_stall_timeout_seconds so the in-process
+    # watchdog gets a chance to recover before the liveness probe restarts the pod.
+    health_max_sync_age_seconds: float = 300.0
     sse_queue_maxsize: int = 100
     mcp_port: int = 8000
     mcp_session_timeout: int = 1800  # seconds; idle sessions are reaped after this long
@@ -74,7 +83,9 @@ class Settings(BaseSettings):
         return v
 
     @field_validator(
-        "webhook_cooldown_seconds", "webhook_max_queue_seconds", "webhook_timeout_seconds"
+        "webhook_cooldown_seconds", "webhook_max_queue_seconds", "webhook_timeout_seconds",
+        "sync_stall_timeout_seconds", "sync_restart_backoff_max_seconds",
+        "health_max_sync_age_seconds",
     )
     @classmethod
     def cooldown_must_be_positive(cls, v: float) -> float:

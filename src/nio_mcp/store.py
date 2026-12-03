@@ -36,6 +36,16 @@ CREATE INDEX IF NOT EXISTS idx_messages_ts      ON messages (timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_room    ON messages (room_id);
 CREATE INDEX IF NOT EXISTS idx_messages_sender  ON messages (sender);
 CREATE INDEX IF NOT EXISTS idx_messages_pending ON messages (indexed) WHERE indexed = 0;
+-- Live Megolm events nio could not decrypt yet (missing room key). Kept so they can
+-- be decrypted and indexed when the key arrives later, including after a restart.
+CREATE TABLE IF NOT EXISTS undecrypted_events (
+    event_id    TEXT PRIMARY KEY,
+    room_id     TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_undecrypted_session ON undecrypted_events (room_id, session_id);
 """
 
 
@@ -243,6 +253,56 @@ class MessageStore:
             [(eid,) for eid in event_ids],
         )
         self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Undecrypted (Megolm) events awaiting a room key
+    # ------------------------------------------------------------------
+
+    def has_undecrypted_session(self, room_id: str, session_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM undecrypted_events WHERE room_id = ? AND session_id = ? LIMIT 1",
+            (room_id, session_id),
+        ).fetchone()
+        return row is not None
+
+    def add_undecrypted(
+        self, event_id: str, room_id: str, session_id: str, source: str, received_at: int
+    ) -> bool:
+        cur = self._conn.execute(
+            """INSERT OR IGNORE INTO undecrypted_events
+               (event_id, room_id, session_id, source, received_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (event_id, room_id, session_id, source, received_at),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def get_undecrypted(
+        self, room_id: Optional[str] = None, session_id: Optional[str] = None
+    ) -> list[dict]:
+        if room_id is not None and session_id is not None:
+            rows = self._conn.execute(
+                """SELECT event_id, room_id, session_id, source FROM undecrypted_events
+                   WHERE room_id = ? AND session_id = ? ORDER BY received_at""",
+                (room_id, session_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """SELECT event_id, room_id, session_id, source FROM undecrypted_events
+                   ORDER BY received_at"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_undecrypted(self, event_id: str) -> None:
+        self._conn.execute("DELETE FROM undecrypted_events WHERE event_id = ?", (event_id,))
+        self._conn.commit()
+
+    def prune_undecrypted(self, older_than_ms: int) -> int:
+        cur = self._conn.execute(
+            "DELETE FROM undecrypted_events WHERE received_at < ?", (older_than_ms,)
+        )
+        self._conn.commit()
+        return cur.rowcount
 
     def get_pending_messages(self) -> list[MessageRecord]:
         rows = self._conn.execute(

@@ -64,6 +64,9 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | `BACKFILL_PAGES_MAX` | no | `10` | Maximum backfill pages per room; `0` = full history |
 | `MESSAGE_BUFFER_SIZE` | no | `500` | In-memory ring buffer size for `get_recent_messages` |
 | `MATRIX_SYNC_TIMEOUT_MS` | no | `30000` | Matrix `/sync` long-poll timeout in milliseconds |
+| `SYNC_STALL_TIMEOUT_SECONDS` | no | `180` | If live sync makes no progress (no completed `/sync`, no processed event) for this long, the sync loop is cancelled and restarted |
+| `SYNC_RESTART_BACKOFF_MAX_SECONDS` | no | `300` | Cap for the exponential backoff (1s, 2s, 4s, …) between sync-loop restarts after a crash |
+| `HEALTH_MAX_SYNC_AGE_SECONDS` | no | `300` | `/health` returns 503 once live sync has started and no sync progress has been seen for this long. Keep it above `SYNC_STALL_TIMEOUT_SECONDS` |
 | `SSE_QUEUE_MAXSIZE` | no | `100` | Per-subscriber SSE event queue cap (oldest dropped when full) |
 | `MCP_PORT` | no | `8000` | Port for the HTTP server; MCP at `/mcp`, Matrix event SSE at `/events`, health at `/health` |
 | `HTTP_AUTH_TOKEN` | no | — | If set, requires `Authorization: Bearer <token>` for all endpoints |
@@ -247,6 +250,8 @@ curl http://localhost:8000/health
 # {"status":"ok"}
 ```
 
+`/health` is a liveness check. It returns `200` while the initial sync/backfill is still running. Once live sync has started, it returns `503` if the sync loop has died or has made no progress for `HEALTH_MAX_SYNC_AGE_SECONDS`. It also returns `503` if Matrix startup failed. The sync loop restarts itself after crashes (exponential backoff) and stalls (`SYNC_STALL_TIMEOUT_SECONDS`), so a `503` means in-process recovery has not worked and the process should be restarted.
+
 ## Architecture
 
 ```
@@ -280,9 +285,11 @@ curl http://localhost:8000/health
 2. `restore_login()` loads credentials from env vars (works on first run — no prior session needed)
 3. Initial `sync(full_state=True)` anchors the sync token
 4. Backfill: for each joined room, paginate backwards from the initial sync's `prev_batch` token until `end` is absent (Matrix spec) or `BACKFILL_PAGES_MAX` is reached
-5. Register live message callback, then `sync_forever(since=<initial token>)` — no gap between backfill and live
+5. Register live callbacks (each wrapped so one bad event is logged and skipped), then run `sync_forever(since=<initial token>)` under a supervisor that restarts it on crash/stall — no gap between backfill and live
 
-**E2EE note:** On a brand-new deployment the Olm store is empty, so messages encrypted before this device joined cannot be decrypted. New messages in encrypted rooms will be decryptable once device trust is established. Plaintext rooms are unaffected. To recover historical encrypted messages see [Decrypting historical messages](#decrypting-historical-messages-in-encrypted-rooms).
+**E2EE note:** On a brand-new deployment the Olm store is empty, so messages encrypted before this device joined cannot be decrypted. New messages in encrypted rooms will be decryptable once device trust is established. Plaintext rooms are unaffected.
+
+Live encrypted events that arrive before their room key are not dropped. They are stored in the `undecrypted_events` table, a room-key request is sent to your other devices once per session (with one WARNING log), and decryption is retried when an `m.room_key` / `m.forwarded_room_key` arrives and on every startup. Events whose key never arrives are discarded after 7 days. Note that nio only accepts *forwarded* keys from your own devices that it has marked verified, so in practice recovery comes from the original sender sharing the key late, or from a key-backup import. To recover historical encrypted messages see [Decrypting historical messages](#decrypting-historical-messages-in-encrypted-rooms).
 
 ## Decrypting historical messages in encrypted rooms
 

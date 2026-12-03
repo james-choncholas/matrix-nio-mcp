@@ -359,6 +359,16 @@ async def health():
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Matrix client startup failed",
         )
+    matrix_client = app.state.matrix_client
+    if matrix_client is not None:
+        # 503 if the live sync loop died or stopped making progress. During the
+        # initial sync/backfill (before live sync starts) this stays healthy.
+        sync = matrix_client.sync_health()
+        if not sync.ok:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=sync.reason,
+            )
     return {"status": "ok"}
 
 

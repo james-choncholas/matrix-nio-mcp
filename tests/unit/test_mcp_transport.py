@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch, AsyncMock
 from httpx import AsyncClient, ASGITransport
 
 import nio_mcp.server as server_module
+from nio_mcp.matrix_client import SyncHealth
 
 
 class _FakeSessionManager:
@@ -287,6 +288,8 @@ async def test_lifespan_does_not_block_on_matrix_startup():
     fake_mc = MagicMock()
     fake_mc.start = AsyncMock(side_effect=_blocking_start)
     fake_mc.stop = AsyncMock()
+    # Live sync has not started yet (start() is still blocked in bootstrap).
+    fake_mc.sync_health = MagicMock(return_value=SyncHealth(ok=True))
 
     sm = _FakeSessionManager()
     settings = MagicMock()
