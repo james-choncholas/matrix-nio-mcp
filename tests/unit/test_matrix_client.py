@@ -216,7 +216,7 @@ async def test_start_passes_initial_sync_next_batch_to_sync_forever(
     c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
     with (
         patch("nio_mcp.matrix_client.asyncio.create_task") as create_task,
-        patch.object(MatrixMCPClient, "_supervise_sync", new_callable=AsyncMock) as supervise,
+        patch.object(MatrixMCPClient, "_run_live_sync", new_callable=AsyncMock) as run_live_sync,
     ):
         def close_coro(coro):
             if not inspect.iscoroutine(coro):
@@ -228,8 +228,37 @@ async def test_start_passes_initial_sync_next_batch_to_sync_forever(
         await c.start()
     c._store.close()
 
-    # Live sync runs under the supervisor, anchored at the initial sync's next_batch.
-    supervise.assert_called_once_with(initial_sync.next_batch)
+    # Live sync starts at the initial sync's next_batch.
+    run_live_sync.assert_called_once_with(initial_sync.next_batch)
+
+
+@pytest.mark.parametrize("hangs", [True, False])
+async def test_failed_initial_sync_does_not_start_backfill(
+    mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path,
+    hangs,
+):
+    cfg = _make_config()
+    cfg.matrix_store_path = str(tmp_path)
+    cfg.health_max_sync_age_seconds = 0.01
+    mock_nio_client.loaded_sync_token = None
+    c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
+    if hangs:
+        async def hang(**kwargs):
+            await asyncio.Event().wait()
+
+        mock_nio_client.sync.side_effect = hang
+        expected_error = TimeoutError
+    else:
+        mock_nio_client.sync.return_value = nio.ErrorResponse("unavailable")
+        expected_error = RuntimeError
+
+    try:
+        with pytest.raises(expected_error):
+            await c.start()
+        mock_nio_client.joined_rooms.assert_not_awaited()
+        assert not c._is_backfill_complete()
+    finally:
+        await c.stop()
 
 
 async def test_start_resumes_from_stored_token_on_restart(
@@ -248,7 +277,7 @@ async def test_start_resumes_from_stored_token_on_restart(
 
     with (
         patch("nio_mcp.matrix_client.asyncio.create_task") as create_task,
-        patch.object(MatrixMCPClient, "_supervise_sync", new_callable=AsyncMock) as supervise,
+        patch.object(MatrixMCPClient, "_run_live_sync", new_callable=AsyncMock) as run_live_sync,
     ):
         def capture_and_close(coro):
             if not inspect.iscoroutine(coro):
@@ -265,7 +294,7 @@ async def test_start_resumes_from_stored_token_on_restart(
     mock_nio_client.joined_rooms.assert_not_called()
     # sync_forever must be started from the stored token
     assert create_task.called
-    supervise.assert_called_once_with("stored_t99")
+    run_live_sync.assert_called_once_with("stored_t99")
 
 
 async def test_start_restart_with_persisted_room_does_not_crash_and_send_message_works(
@@ -680,7 +709,6 @@ async def test_send_message_calls_room_send(client, mock_nio_client):
         room_id="!room:x",
         message_type="m.room.message",
         content={"msgtype": "m.text", "body": "Hello!"},
-        ignore_unverified_devices=True,
     )
 
 
@@ -867,7 +895,7 @@ async def test_start_does_not_clear_backfill_sentinel_for_same_key(
 
     with (
         patch("nio_mcp.matrix_client.asyncio.create_task") as create_task,
-        patch.object(MatrixMCPClient, "_supervise_sync", new_callable=AsyncMock) as supervise,
+        patch.object(MatrixMCPClient, "_run_live_sync", new_callable=AsyncMock) as run_live_sync,
     ):
         create_task.side_effect = lambda coro: (coro.close(), MagicMock())[1]
         await c.start()
@@ -876,7 +904,7 @@ async def test_start_does_not_clear_backfill_sentinel_for_same_key(
     # Fast restart path: no sync, no backfill.
     mock_nio_client.sync.assert_not_called()
     mock_nio_client.joined_rooms.assert_not_called()
-    supervise.assert_called_once_with("stored_t99")
+    run_live_sync.assert_called_once_with("stored_t99")
 
 
 # --- ignored rooms ---

@@ -1,4 +1,4 @@
-"""Sync-loop supervision, callback isolation, /health staleness and E2EE retry."""
+"""Sync-loop liveness, callback isolation, /health staleness and E2EE retry."""
 import asyncio
 import json
 import logging
@@ -10,6 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 import nio_mcp.server as server_module
+import nio_mcp.store as store_module
 from nio_mcp.matrix_client import MatrixMCPClient, SyncHealth
 
 
@@ -18,8 +19,6 @@ def _config(**overrides):
     cfg.matrix_user_id = "@bot:example.org"
     cfg.matrix_sync_timeout_ms = 30000
     cfg.ignored_room_ids = frozenset()
-    cfg.sync_stall_timeout_seconds = 180.0
-    cfg.sync_restart_backoff_max_seconds = 0.01
     cfg.health_max_sync_age_seconds = 300.0
     for k, v in overrides.items():
         setattr(cfg, k, v)
@@ -29,7 +28,7 @@ def _config(**overrides):
 @pytest.fixture
 def nio_client():
     c = MagicMock(spec=nio.AsyncClient)
-    c.next_batch = None
+    c.outgoing_key_requests = {}
     c.olm = None
     c.rooms = {}
     c.request_room_key = AsyncMock()
@@ -52,158 +51,65 @@ def _make(tmp_path, nio_client, **cfg_overrides):
     return c
 
 
-async def _wait_until(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not reached in time")
-        await asyncio.sleep(0.005)
-
-
-# --------------------------------------------------------------------------- #
-# Supervisor                                                                   #
-# --------------------------------------------------------------------------- #
-
-async def test_supervisor_restarts_crashed_sync_from_latest_token(tmp_path, nio_client, caplog):
-    calls = []
-    hang = asyncio.Event()
-
-    async def sync_forever(since, timeout):
-        calls.append(since)
-        if len(calls) == 1:
-            nio_client.next_batch = "s_after_crash"  # nio advanced before blowing up
-            raise RuntimeError("olm exploded")
-        await hang.wait()
-
-    nio_client.sync_forever = sync_forever
-    nio_client.stop_sync_forever = MagicMock(side_effect=hang.set)
+@pytest.mark.parametrize("crash", [False, True])
+async def test_finished_live_sync_is_unhealthy(tmp_path, nio_client, caplog, crash):
+    if crash:
+        nio_client.sync_forever.side_effect = RuntimeError("sync failed")
     c = _make(tmp_path, nio_client)
 
-    with caplog.at_level(logging.ERROR, logger="nio_mcp.matrix_client"):
-        c._start_live_sync("s0")
-        await _wait_until(lambda: len(calls) >= 2)
+    c._start_live_sync("s0")
+    await c._sync_task
 
-    assert calls == ["s0", "s_after_crash"]
-    crash = [r for r in caplog.records if "crashed" in r.getMessage()]
-    assert crash and crash[0].exc_info is not None  # full traceback logged
-    assert "olm exploded" in caplog.text
-    assert not c._sync_task.done()
-
+    nio_client.sync_forever.assert_awaited_once_with(since="s0", timeout=30000)
+    assert not c.sync_health().ok
+    if crash:
+        assert any(record.exc_info for record in caplog.records if "crashed" in record.message)
     await c.stop()
+    nio_client.close.assert_awaited_once()
 
 
-async def test_supervisor_backoff_grows_and_is_capped(tmp_path, nio_client):
-    async def sync_forever(since, timeout):
-        raise RuntimeError("boom")
-
-    nio_client.sync_forever = sync_forever
-    c = _make(tmp_path, nio_client, sync_restart_backoff_max_seconds=4.0)
-
-    delays = []
-
-    async def fake_wait_for(aw, timeout):
-        delays.append(timeout)
-        aw.close()
-        if len(delays) >= 6:
-            c._stop_event.set()
-        raise asyncio.TimeoutError
-
-    with patch("nio_mcp.matrix_client.asyncio.wait_for", side_effect=fake_wait_for):
-        await c._supervise_sync("s0")
-
-    assert delays == [1.0, 2.0, 4.0, 4.0, 4.0, 4.0]
-
-
-async def test_supervisor_resets_backoff_after_successful_syncs(tmp_path, nio_client):
-    attempt = 0
-
-    async def sync_forever(since, timeout):
-        nonlocal attempt
-        attempt += 1
-        if attempt == 3:
-            await c._on_sync_response(MagicMock(next_batch="s"))  # healthy run
-        raise RuntimeError("boom")
-
-    nio_client.sync_forever = sync_forever
-    c = _make(tmp_path, nio_client, sync_restart_backoff_max_seconds=300.0)
-    delays = []
-
-    async def fake_wait_for(aw, timeout):
-        delays.append(timeout)
-        aw.close()
-        if len(delays) >= 4:
-            c._stop_event.set()
-        raise asyncio.TimeoutError
-
-    with patch("nio_mcp.matrix_client.asyncio.wait_for", side_effect=fake_wait_for):
-        await c._supervise_sync("s0")
-
-    assert delays == [1.0, 2.0, 1.0, 2.0]
-
-
-async def test_supervisor_cancels_and_restarts_stalled_sync(tmp_path, nio_client, caplog):
-    calls = []
-    cancelled = asyncio.Event()
-
-    async def sync_forever(since, timeout):
-        calls.append(since)
-        if len(calls) == 1:
-            try:
-                await asyncio.Event().wait()  # hangs forever, never syncs
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-        else:
-            while not stop.is_set():  # healthy: keeps completing syncs
-                await c._on_sync_response(MagicMock(next_batch="s"))
-                await asyncio.sleep(0.01)
-
-    stop = asyncio.Event()
-    nio_client.sync_forever = sync_forever
-    nio_client.stop_sync_forever = MagicMock(side_effect=stop.set)
-    c = _make(tmp_path, nio_client, sync_stall_timeout_seconds=0.1)
-
-    with caplog.at_level(logging.ERROR, logger="nio_mcp.matrix_client"):
-        c._start_live_sync("s0")
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
-        await _wait_until(lambda: len(calls) >= 2)
-
-    assert "no progress" in caplog.text
-    assert c.sync_health().ok
-    await c.stop()
-
-
-async def test_stop_ends_supervisor_without_restart(tmp_path, nio_client):
-    calls = []
+async def test_stop_lets_sync_finish(tmp_path, nio_client):
+    started = asyncio.Event()
     stop_requested = asyncio.Event()
 
     async def sync_forever(since, timeout):
-        calls.append(since)
-        await stop_requested.wait()  # returns gracefully like nio does on stop
+        started.set()
+        await stop_requested.wait()
 
-    nio_client.sync_forever = sync_forever
-    nio_client.stop_sync_forever = MagicMock(side_effect=stop_requested.set)
+    nio_client.sync_forever.side_effect = sync_forever
+    nio_client.stop_sync_forever.side_effect = stop_requested.set
     c = _make(tmp_path, nio_client)
 
     c._start_live_sync("s0")
-    await _wait_until(lambda: calls)
-    await asyncio.wait_for(c.stop(), timeout=2.0)
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(c.stop(), timeout=2)
 
-    assert calls == ["s0"]
+    nio_client.sync_forever.assert_awaited_once()
     assert c._sync_task.done() and not c._sync_task.cancelled()
 
 
-async def test_stop_wakes_supervisor_sleeping_in_backoff(tmp_path, nio_client):
-    async def sync_forever(since, timeout):
-        raise RuntimeError("boom")
+async def test_cancelled_stop_cancels_live_sync_and_closes_client(tmp_path, nio_client):
+    started = asyncio.Event()
+    stop_requested = asyncio.Event()
 
-    nio_client.sync_forever = sync_forever
-    c = _make(tmp_path, nio_client, sync_restart_backoff_max_seconds=300.0)
-    # Backoff is long (300s cap, first delay 1s+), so stop() must interrupt it.
+    async def sync_forever(since, timeout):
+        started.set()
+        await asyncio.Event().wait()
+
+    nio_client.sync_forever.side_effect = sync_forever
+    nio_client.stop_sync_forever.side_effect = stop_requested.set
+    c = _make(tmp_path, nio_client)
     c._start_live_sync("s0")
-    await asyncio.sleep(0.05)
-    await asyncio.wait_for(c.stop(), timeout=2.0)
-    assert c._sync_task.done()
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    shutdown = asyncio.create_task(c.stop())
+    await asyncio.wait_for(stop_requested.wait(), timeout=2)
+    shutdown.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutdown
+
+    assert c._sync_task.cancelled()
+    nio_client.close.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #
@@ -289,14 +195,18 @@ async def test_sync_health_fails_when_sync_task_dead(tmp_path, nio_client):
 async def test_sync_health_fails_when_last_sync_is_stale(tmp_path, nio_client):
     c = _make(tmp_path, nio_client, health_max_sync_age_seconds=60.0)
     c._sync_task = asyncio.create_task(asyncio.Event().wait())
+    nio_client.stop_sync_forever.side_effect = c._sync_task.cancel
     try:
         c._last_sync_activity = time.monotonic() - 61
         h = c.sync_health()
         assert not h.ok and "No Matrix sync progress" in h.reason
+        await c._guarded(AsyncMock())(MagicMock())
+        assert c.sync_health().ok
+        c._last_sync_activity = time.monotonic() - 61
         await c._on_sync_response(MagicMock(next_batch="s"))
         assert c.sync_health().ok
     finally:
-        c._sync_task.cancel()
+        await c.stop()
 
 
 @pytest.mark.parametrize(
@@ -365,12 +275,13 @@ async def test_undecryptable_event_is_persisted_and_key_requested_once(
     c = _make(tmp_path, nio_client)
     with caplog.at_level(logging.WARNING, logger="nio_mcp.matrix_client"):
         await c._on_undecryptable(_room(), _megolm("$enc1"))
-        await c._on_undecryptable(_room(), _megolm("$enc2"))  # same session
+        nio_client.outgoing_key_requests["sess1"] = object()
+        await c._on_undecryptable(_room(), _megolm("$enc2"))
 
     assert [r["event_id"] for r in c._store.get_undecrypted()] == ["$enc1", "$enc2"]
     nio_client.request_room_key.assert_awaited_once()
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "sess1" in warnings[0].getMessage()
+    assert len(warnings) == 1 and "$enc1" in warnings[0].getMessage()
 
 
 async def test_undecryptable_tolerates_key_already_requested(tmp_path, nio_client):
@@ -378,6 +289,15 @@ async def test_undecryptable_tolerates_key_already_requested(tmp_path, nio_clien
     nio_client.request_room_key.side_effect = nio.LocalProtocolError("already sent")
     await c._on_undecryptable(_room(), _megolm())
     assert len(c._store.get_undecrypted()) == 1
+
+
+async def test_later_event_retries_failed_key_request(tmp_path, nio_client):
+    c = _make(tmp_path, nio_client)
+    nio_client.request_room_key.side_effect = [nio.ErrorResponse("unavailable"), None]
+    await c._on_undecryptable(_room(), _megolm("$enc1"))
+    await c._on_undecryptable(_room(), _megolm("$enc2"))
+
+    assert nio_client.request_room_key.await_count == 2
 
 
 async def test_undecryptable_in_ignored_room_is_skipped(tmp_path, nio_client):
@@ -403,9 +323,13 @@ async def test_room_key_arrival_decrypts_and_indexes_pending_event(tmp_path, nio
     nio_client.decrypt_event = MagicMock(return_value=decrypted)
 
     key_event = MagicMock(room_id="!r:example.org", session_id="sess1")
+    with patch.object(c._store, "insert_message", side_effect=OSError("database unavailable")):
+        await c._on_room_key(key_event)
+    assert [r["event_id"] for r in c._store.get_undecrypted()] == ["$enc1", "$other"]
+
     await c._on_room_key(key_event)
 
-    nio_client.decrypt_event.assert_called_once()
+    assert nio_client.decrypt_event.call_count == 2
     assert [r["event_id"] for r in c._store.get_undecrypted()] == ["$other"]
     stored = c._store.get_recent_messages(10)
     assert [m.body for m in stored] == ["hi from messenger"]
@@ -423,15 +347,23 @@ async def test_retry_keeps_event_when_key_still_missing(tmp_path, nio_client):
     assert len(c._store.get_undecrypted()) == 1
 
 
-async def test_retry_prunes_events_older_than_retention(tmp_path, nio_client):
+async def test_live_sync_prunes_events_older_than_retention(tmp_path, nio_client):
     c = _make(tmp_path, nio_client)
-    nio_client.olm = MagicMock()
-    nio_client.decrypt_event = MagicMock(side_effect=nio.EncryptionError("no session"))
     c._store.add_undecrypted("$old", "!r:example.org", "s", json.dumps(_megolm().source), 0)
+    await c._on_undecryptable(_room(), _megolm())
 
-    await c._retry_undecrypted()
+    await c._on_sync_response(MagicMock())
 
-    assert c._store.get_undecrypted() == []
+    assert [row["event_id"] for row in c._store.get_undecrypted()] == ["$enc1"]
+
+
+async def test_undecrypted_queue_keeps_newest_events(tmp_path, nio_client, monkeypatch):
+    monkeypatch.setattr(store_module, "_UNDECRYPTED_MAX_EVENTS", 2)
+    c = _make(tmp_path, nio_client)
+    for event_id in ("$first", "$second", "$third"):
+        c._store.add_undecrypted(event_id, "!r:example.org", "s", "{}", 1)
+
+    assert [row["event_id"] for row in c._store.get_undecrypted()] == ["$second", "$third"]
 
 
 async def test_retry_is_noop_without_e2ee_support(tmp_path, nio_client):

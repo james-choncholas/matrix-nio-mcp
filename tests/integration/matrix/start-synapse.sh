@@ -22,6 +22,9 @@ for listener in cfg.get("listeners", []):
 
 cfg["enable_registration"] = True
 cfg["enable_registration_without_verification"] = True
+# The suite registers all test users from one address and sends history in bursts.
+cfg["rc_registration"] = {"per_second": 100, "burst_count": 100}
+cfg["rc_message"] = {"per_second": 100, "burst_count": 100}
 cfg["suppress_key_server_warning"] = True
 cfg["allow_public_rooms_without_auth"] = True
 cfg["allow_public_rooms_over_federation"] = False

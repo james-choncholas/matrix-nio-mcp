@@ -24,7 +24,7 @@ tests/
 
 Entry point: `server.py:main()` starts a uvicorn/FastAPI server. The MCP protocol is served over Streamable HTTP at `/mcp` via `StreamableHTTPSessionManager`. A separate `/events` SSE endpoint streams live Matrix messages for webhook subscribers.
 
-Important server-level behavior: FastAPI startup does **not** wait for `MatrixMCPClient.start()` to finish. The lifespan creates the shared dependencies (`VectorStore`, `WebhookDispatcher`, `MatrixMCPClient`), starts the vector store and webhook dispatcher, then launches `matrix_client.start()` in a background task. This keeps the HTTP server responsive during long backfills. `/health` is therefore a **liveness** endpoint, not a "backfill complete" readiness check: it returns `200 {"status": "ok"}` while bootstrap/backfill is still running. It returns `503` if Matrix startup failed hard, or (once live sync has started) if `MatrixMCPClient.sync_health()` reports the sync supervisor task is dead or there has been no sync progress for `HEALTH_MAX_SYNC_AGE_SECONDS`.
+Important server-level behavior: FastAPI startup does **not** wait for `MatrixMCPClient.start()` to finish. The lifespan creates the shared dependencies (`VectorStore`, `WebhookDispatcher`, `MatrixMCPClient`), starts the vector store and webhook dispatcher, then launches `matrix_client.start()` in a background task. This keeps the HTTP server responsive during long backfills. `/health` is therefore a **liveness** endpoint, not a "backfill complete" readiness check: it returns `200 {"status": "ok"}` while bootstrap/backfill is still running. It returns `503` if Matrix startup failed hard, or (once live sync has started) if `MatrixMCPClient.sync_health()` reports the live sync task is dead or there has been no sync progress for `HEALTH_MAX_SYNC_AGE_SECONDS`.
 
 ---
 
@@ -114,14 +114,13 @@ Returns the current server state. Key fields used here:
 
 Non-obvious nio behavior: `AsyncClient.sync()` falls back to `client.loaded_sync_token` when `since=` is omitted. On the interrupted-backfill retry path, `start()` clears `loaded_sync_token` before calling `sync(full_state=True)` so the request is truly tokenless; otherwise nio would issue an incremental sync from the persisted crash token.
 
-### Sync supervision
+### Live sync liveness
 
-`sync_forever` is never started as a bare task. `_start_live_sync(since)` registers the callbacks and starts `_supervise_sync(since)`, and that supervisor owns the real `sync_forever` task:
+`_start_live_sync(since)` registers guarded callbacks and starts a single `sync_forever` task. It logs failures, and `/health` returns 503 when the task exits or stops making progress. Kubernetes uses the liveness probe to restart the process.
 
-- If `sync_forever` raises, the supervisor logs the full traceback and restarts it from `client.next_batch`. nio saves `next_batch` *before* running callbacks, so a sync response that crashes partway through is skipped rather than replayed forever. Backoff is 1s, 2s, 4s, … capped at `SYNC_RESTART_BACKOFF_MAX_SECONDS`. It resets to 1s if the previous run completed at least one sync.
-- Progress is tracked in `_last_sync_activity` (monotonic). It is updated by a `SyncResponse` response callback (one DEBUG log per completed sync) and after every event callback, so a long catch-up sync still counts as progress. If there is no progress for `SYNC_STALL_TIMEOUT_SECONDS`, the watchdog cancels and restarts the loop. This matters because nio's first sync in `sync_forever` has no client-side timeout and can hang indefinitely.
-- Every event and to-device callback is wrapped by `_guarded()`. nio runs callbacks inside `_handle_sync`, so an exception from one callback would otherwise propagate out of `sync_forever` and kill it.
-- `stop()` sets `_stop_event` (which also wakes a supervisor sleeping in backoff), then calls `stop_sync_forever()`.
+- Nio saves `next_batch` before dispatching callbacks. Progress is tracked after each handled event, each recovered encrypted message, and each successful sync response.
+- Event and to-device callbacks are wrapped by `_guarded()` to log failures and continue dispatching.
+- `stop()` calls `stop_sync_forever()` and gives the active sync up to 35 seconds to finish before cancelling it.
 
 ### `sync_forever(since=..., timeout=30000)`
 
@@ -246,8 +245,8 @@ Understanding this sequence is critical for any change to `matrix_client.py:star
          {MATRIX_STORE_PATH}/pending_index.json before a prior crash
 5. _retry_undecrypted()  (decrypt stored MegolmEvents whose keys have since arrived)
 6. _start_live_sync(loaded_sync_token)
-       ↓ registers guarded callbacks, then asyncio.create_task(_supervise_sync(...)),
-         which runs client.sync_forever(since=loaded_sync_token, ...)
+       ↓ registers guarded callbacks and starts
+         client.sync_forever(since=loaded_sync_token, ...) in a task
        ↓ Matrix server delivers all events missed during downtime from that token forward
          _seen_event_ids prevents double-insertion if any replayed events were already
          in the loaded buffer or pending-index journal
@@ -278,7 +277,7 @@ This is the failure-recovery path for "first sync succeeded, process died before
        ↓ replays any messages left in {MATRIX_STORE_PATH}/pending_index.json
          from a prior interrupted live-sync phase
 9. _retry_undecrypted()
-10. _start_live_sync(initial_sync.next_batch)  (guarded callbacks + supervised sync_forever)
+10. _start_live_sync(initial_sync.next_batch)  (guarded callbacks + sync_forever task)
 ```
 
 This retry path guarantees the process will not permanently skip bootstrap just because nio persisted `next_batch` before local indexing finished. A moved retry anchor may consume part of a bounded backfill budget; that is intentional and controlled by `BACKFILL_PAGES_MAX`.
@@ -310,7 +309,7 @@ This retry path guarantees the process will not permanently skip bootstrap just 
          live messages had been journaled to {MATRIX_STORE_PATH}/pending_index.json
 8. _retry_undecrypted(); _start_live_sync(initial_sync.next_batch) registers guarded callbacks
        ↓ registered AFTER backfill + initial-sync indexing to avoid double-indexing
-9. supervisor task runs client.sync_forever(since=initial_sync.next_batch, ...)
+9. live sync task runs client.sync_forever(since=initial_sync.next_batch, ...)
        ↓ live sync starts from the exact token captured before backfill
 ```
 
@@ -375,9 +374,9 @@ The text passed to the embedding model is `body` only. `sender_search` stores di
 ## E2EE notes
 
 - nio 0.26 uses `vodozemac`; E2EE is active whenever it is importable (including the local test environment). `sync_forever` already runs `keys_upload` / `keys_query` / `keys_claim` whenever `should_*` is true, and unknown sender devices are added to `users_for_key_query` by nio automatically.
-- Receiving does not require device verification. nio decrypts Megolm from unverified devices. `send_message` passes `ignore_unverified_devices=True` (bot-style, same as Element's default).
-- Undecryptable live events arrive as `MegolmEvent` → `_on_undecryptable()`. Each one is persisted to the `undecrypted_events` table. Once per (room, session) it logs one WARNING and calls `request_room_key()`. `LocalProtocolError` (already requested; nio persists outgoing requests) is ignored.
-- `RoomKeyEvent` / `ForwardedRoomKeyEvent` to-device callbacks → `_retry_undecrypted(room_id, session_id)`. Every startup also retries everything and prunes rows older than 7 days. Decrypted `RoomMessageText` goes through `_on_message()` (indexed and dispatched to the webhook).
+- Receiving does not require device verification. nio decrypts Megolm from unverified devices.
+- Undecryptable live events arrive as `MegolmEvent` → `_on_undecryptable()`. SQLite retains the latest 10,000 pending events and expires rows after seven days. Nio tracks successful room-key requests, and later events can retry a failed request.
+- `RoomKeyEvent` / `ForwardedRoomKeyEvent` to-device callbacks retry that room and session. Startup retries all pending encrypted rows. Recovered text goes through `_on_message()`, and its ciphertext is removed after the message is durably handled.
 - nio only accepts `m.forwarded_room_key` from **our own, locally verified** devices (`_should_accept_forward`). Modern Element only answers key requests from cross-signed devices, and nio has no cross-signing. So in practice, keys are recovered only when the original sender shares the session late, or via the key-backup import. Senders that never share keys with this device (e.g. a device with "no Olm session") cannot be fixed client-side.
 - Backfilled or initial-sync encrypted history is **not** tracked in `undecrypted_events`. Use the key-backup import for history.
 
@@ -445,9 +444,7 @@ docker push gitea.choncholas.com/cloud/nio-mcp:main
 | `MCP_PORT` | `8000` | Port for the HTTP server; MCP at `/mcp`, Matrix event SSE at `/events` |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model name |
 | `EMBEDDING_VECTOR_SIZE` | `1536` | Must match the chosen model's output dimension; mismatch causes cryptic Qdrant errors |
-| `SYNC_STALL_TIMEOUT_SECONDS` | `180` | Watchdog: restart sync after this long without progress |
-| `SYNC_RESTART_BACKOFF_MAX_SECONDS` | `300` | Cap for exponential backoff between sync restarts |
-| `HEALTH_MAX_SYNC_AGE_SECONDS` | `300` | `/health` → 503 after this long without sync progress (keep > stall timeout) |
+| `HEALTH_MAX_SYNC_AGE_SECONDS` | `300` | Live sync progress deadline for `/health` and initial full-state sync timeout |
 | `MATRIX_STORE_PATH` | `/tmp/nio_store` | Created automatically; use a volume in production. Also stores `buffer.json` (restart warm-start cache), `pending_index.json` (live-message retry journal), and `backfill_complete` (bootstrap sentinel) |
 
 ---

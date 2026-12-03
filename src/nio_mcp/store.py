@@ -6,6 +6,9 @@ from nio_mcp.models import MessageRecord
 
 logger = logging.getLogger(__name__)
 
+_UNDECRYPTED_MAX_EVENTS = 10_000
+_UNDECRYPTED_RETENTION_MS = 7 * 24 * 3600 * 1000
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -46,6 +49,7 @@ CREATE TABLE IF NOT EXISTS undecrypted_events (
     received_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_undecrypted_session ON undecrypted_events (room_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_undecrypted_received ON undecrypted_events (received_at);
 """
 
 
@@ -63,6 +67,8 @@ class MessageStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        with self._conn:
+            self._trim_undecrypted()
 
     def close(self) -> None:
         if self._conn:
@@ -267,15 +273,24 @@ class MessageStore:
 
     def add_undecrypted(
         self, event_id: str, room_id: str, session_id: str, source: str, received_at: int
-    ) -> bool:
-        cur = self._conn.execute(
-            """INSERT OR IGNORE INTO undecrypted_events
-               (event_id, room_id, session_id, source, received_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (event_id, room_id, session_id, source, received_at),
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """INSERT OR IGNORE INTO undecrypted_events
+                   (event_id, room_id, session_id, source, received_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (event_id, room_id, session_id, source, received_at),
+            )
+            self._trim_undecrypted()
+
+    def _trim_undecrypted(self) -> None:
+        self._conn.execute(
+            """DELETE FROM undecrypted_events WHERE rowid IN (
+                   SELECT rowid FROM undecrypted_events
+                   ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?
+               )""",
+            (_UNDECRYPTED_MAX_EVENTS,),
         )
-        self._conn.commit()
-        return cur.rowcount > 0
 
     def get_undecrypted(
         self, room_id: Optional[str] = None, session_id: Optional[str] = None
@@ -297,12 +312,12 @@ class MessageStore:
         self._conn.execute("DELETE FROM undecrypted_events WHERE event_id = ?", (event_id,))
         self._conn.commit()
 
-    def prune_undecrypted(self, older_than_ms: int) -> int:
-        cur = self._conn.execute(
-            "DELETE FROM undecrypted_events WHERE received_at < ?", (older_than_ms,)
+    def prune_undecrypted(self, now_ms: int) -> None:
+        self._conn.execute(
+            "DELETE FROM undecrypted_events WHERE received_at < ?",
+            (now_ms - _UNDECRYPTED_RETENTION_MS,),
         )
         self._conn.commit()
-        return cur.rowcount
 
     def get_pending_messages(self) -> list[MessageRecord]:
         rows = self._conn.execute(

@@ -39,10 +39,6 @@ logger = logging.getLogger(__name__)
 _META_BACKFILL_COMPLETE = "backfill_complete"
 _META_KEY_BACKUP = "key_backup_imported"
 
-# Undecryptable live events older than this are dropped from the retry table.
-_UNDECRYPTED_RETENTION_MS = 7 * 24 * 3600 * 1000
-
-
 @dataclass(frozen=True)
 class SyncHealth:
     """Snapshot of live-sync liveness used by /health."""
@@ -65,11 +61,8 @@ class MatrixMCPClient:
         self._embedding_client = embedding_client
         self._webhook_dispatcher = webhook_dispatcher
         self._client: Optional[AsyncClient] = None
-        # _sync_task is the supervisor; it owns the actual sync_forever task.
         self._sync_task: Optional[asyncio.Task] = None
-        self._stop_event = asyncio.Event()
         self._last_sync_activity: Optional[float] = None  # time.monotonic()
-        self._sync_count = 0
         self._store = MessageStore(
             os.path.join(config.matrix_store_path, "nio_mcp.db")
         )
@@ -113,7 +106,7 @@ class MatrixMCPClient:
             await self._retry_pending_index()
             await self._reconcile_sender_names()
             await self._retry_undecrypted()
-            logger.info("Resuming from stored sync token %s", stored_token)
+            logger.info("Resuming Matrix live sync")
             self._start_live_sync(stored_token)
         else:
             # Fresh start (or retry after interrupted backfill or first key import):
@@ -137,7 +130,11 @@ class MatrixMCPClient:
                 self._client.loaded_sync_token = ""
 
             logger.info("Performing initial sync to anchor timeline position")
-            initial_sync: SyncResponse = await self._client.sync(full_state=True)
+            # nio disables the HTTP timeout on a full-state sync.
+            async with asyncio.timeout(self._config.health_max_sync_age_seconds):
+                initial_sync = await self._client.sync(full_state=True)
+            if isinstance(initial_sync, nio.ErrorResponse):
+                raise RuntimeError("Matrix initial sync failed")
 
             await self._populate_rooms_from_sync(initial_sync)
 
@@ -152,31 +149,22 @@ class MatrixMCPClient:
             await self._reconcile_sender_names()
             await self._retry_undecrypted()
 
-            logger.info("Starting live sync from token %s", initial_sync.next_batch)
+            logger.info("Starting Matrix live sync")
             self._start_live_sync(initial_sync.next_batch)
 
     async def stop(self) -> None:
-        # Ask sync_forever to exit after the current iteration so _handle_sync
-        # (token advance + callbacks) runs to completion before we snapshot state.
-        # Hard-cancel only if the graceful exit hasn't happened within the poll
-        # window; asyncio.shield keeps the task alive if wait_for times out first.
-        # _stop_event tells the supervisor not to restart the loop (and wakes it
-        # if it is sleeping in restart backoff).
-        self._stop_event.set()
-        if self._client:
-            self._client.stop_sync_forever()
-        if self._sync_task:
-            try:
-                await asyncio.wait_for(asyncio.shield(self._sync_task), timeout=35.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+        # Give nio time to finish the current /sync and persist its events.
+        try:
+            if self._sync_task and not self._sync_task.done():
+                self._client.stop_sync_forever()
+                await asyncio.wait({self._sync_task}, timeout=35.0)
+        finally:
+            if self._sync_task and not self._sync_task.done():
                 self._sync_task.cancel()
-                try:
-                    await self._sync_task
-                except asyncio.CancelledError:
-                    pass
-        self._store.close()
-        if self._client:
-            await self._client.close()
+                await asyncio.gather(self._sync_task, return_exceptions=True)
+            self._store.close()
+            if self._client:
+                await self._client.close()
 
     def sync_health(self) -> SyncHealth:
         """Report whether the live sync loop is alive and making progress.
@@ -223,10 +211,6 @@ class MatrixMCPClient:
             room_id=room_id,
             message_type="m.room.message",
             content={"msgtype": msgtype, "body": body},
-            # Bot-style trust: we never interactively verify devices, so encrypt
-            # to every device in the room (same as Element's default) instead of
-            # raising OlmUnverifiedDeviceError in encrypted rooms.
-            ignore_unverified_devices=True,
         )
         if isinstance(response, nio.RoomSendResponse):
             return {"event_id": response.event_id}
@@ -373,7 +357,17 @@ class MatrixMCPClient:
     def _start_live_sync(self, since: str) -> None:
         self._register_callbacks()
         self._mark_sync_activity()
-        self._sync_task = asyncio.create_task(self._supervise_sync(since))
+        self._sync_task = asyncio.create_task(self._run_live_sync(since))
+
+    async def _run_live_sync(self, since: str) -> None:
+        # nio can leave internal request tasks running when sync_forever raises.
+        # A failed or stalled loop is recovered by the process liveness probe.
+        try:
+            await self._client.sync_forever(
+                since=since, timeout=self._config.matrix_sync_timeout_ms
+            )
+        except Exception:
+            logger.exception("Matrix sync loop crashed")
 
     def _register_callbacks(self) -> None:
         # Every callback is wrapped so a single bad event is logged and skipped
@@ -411,91 +405,19 @@ class MatrixMCPClient:
     def _mark_sync_activity(self) -> None:
         self._last_sync_activity = time.monotonic()
 
-    async def _on_sync_response(self, response) -> None:
-        self._sync_count += 1
+    async def _on_sync_response(self, _response: SyncResponse) -> None:
         self._mark_sync_activity()
-        logger.debug("Sync completed (next_batch=%s)", getattr(response, "next_batch", None))
-
-    async def _supervise_sync(self, since: str) -> None:
-        """Run sync_forever, restarting it with exponential backoff if it dies or stalls."""
-        failures = 0
-        while not self._stop_event.is_set():
-            syncs_before = self._sync_count
-            self._mark_sync_activity()
-            inner = asyncio.create_task(
-                self._client.sync_forever(
-                    since=since, timeout=self._config.matrix_sync_timeout_ms
-                )
-            )
-            try:
-                await self._watch_sync(inner)
-            except asyncio.CancelledError:
-                inner.cancel()
-                try:
-                    await inner
-                except BaseException:
-                    pass
-                raise
-            if self._stop_event.is_set():
-                return
-
-            if self._sync_count > syncs_before:
-                failures = 0  # the loop was healthy for a while; restart quickly
-            failures += 1
-            delay = min(
-                float(2 ** min(failures - 1, 16)),
-                self._config.sync_restart_backoff_max_seconds,
-            )
-            # Resume from the last token nio processed. If a sync response blew up
-            # mid-processing, nio has already advanced next_batch past it, so we
-            # don't replay the same poisonous batch forever.
-            since = getattr(self._client, "next_batch", None) or since
-            logger.warning(
-                "Restarting Matrix sync in %.0fs (consecutive failures: %d, since=%s)",
-                delay, failures, since,
-            )
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-            except asyncio.TimeoutError:
-                pass
-
-    async def _watch_sync(self, inner: asyncio.Task) -> None:
-        """Wait for the sync task to end; cancel it if it stops making progress."""
-        stall = self._config.sync_stall_timeout_seconds
-        poll = max(0.01, min(stall / 4, 30.0))
-        while True:
-            done, _ = await asyncio.wait({inner}, timeout=poll)
-            if done:
-                break
-            idle = time.monotonic() - (self._last_sync_activity or 0.0)
-            if idle > stall:
-                logger.error(
-                    "Matrix sync made no progress for %.0fs; cancelling and restarting it",
-                    idle,
-                )
-                inner.cancel()
-                try:
-                    await inner
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    logger.exception("Matrix sync loop raised while being cancelled")
-                return
-
-        if inner.cancelled():
-            logger.error("Matrix sync task was cancelled unexpectedly")
-        elif inner.exception() is not None:
-            logger.error("Matrix sync loop crashed", exc_info=inner.exception())
-        elif not self._stop_event.is_set():
-            logger.error("Matrix sync loop exited unexpectedly")
+        self._store.prune_undecrypted(int(time.time() * 1000))
+        logger.debug("Matrix sync completed")
 
     # -------------------------------------------------------------------------
     # Internal — live sync callbacks
     # -------------------------------------------------------------------------
 
-    async def _on_message(self, room: MatrixRoom, event: RoomMessageText) -> None:
+    async def _on_message(self, room: MatrixRoom, event: RoomMessageText) -> bool:
+        """Return whether the message is handled or durably queued for indexing."""
         if room.room_id in self._config.ignored_room_ids:
-            return
+            return True
         member = room.users.get(event.sender)
         sender_name = (
             (member.display_name if member and member.display_name else None)
@@ -510,24 +432,26 @@ class MatrixMCPClient:
             body=event.body,
             timestamp=event.server_timestamp,
         )
-        # Persist before indexing; if the DB write fails we skip indexing entirely
-        # so the event isn't silently lost — it will arrive again via live sync.
+        # Persist before indexing so a restart can retry failed indexing.
         try:
             inserted = self._store.insert_message(record, indexed=False)
         except Exception:
-            logger.error(
+            logger.exception(
                 "Failed to persist message %s to DB; skipping indexing", record.event_id
             )
-            return
+            return False
         if not inserted:
-            return  # duplicate event
+            return True  # duplicate event
         try:
-            await self._index_message(record)
+            # One slow embedding request must not hold up an entire sync response.
+            async with asyncio.timeout(30):
+                await self._index_message(record)
             self._store.mark_indexed(record.event_id)
         except Exception:
             logger.exception(
                 "Failed to index message %s; will retry on next startup", record.event_id
             )
+        return True
 
     async def _on_undecryptable(self, room: MatrixRoom, event: MegolmEvent) -> None:
         """nio hands us a MegolmEvent only when it could not decrypt it (no room key).
@@ -547,23 +471,23 @@ class MatrixMCPClient:
             json.dumps(event.source),
             int(time.time() * 1000),
         )
-        if not first_for_session:
-            logger.debug(
-                "Another undecryptable event %s for known missing session %s",
-                event.event_id, event.session_id,
+        if first_for_session:
+            logger.warning(
+                "Cannot decrypt event %s in %s; waiting for a room key", event.event_id, room.room_id
             )
+        # nio persists successful requests. Retry on later events if sending failed.
+        if event.session_id in self._client.outgoing_key_requests:
             return
-        logger.warning(
-            "Cannot decrypt event %s in %s from %s (device %s, session %s): no room key. "
-            "Requesting the key and will retry decryption if it arrives.",
-            event.event_id, room.room_id, event.sender, event.device_id, event.session_id,
-        )
         try:
-            response = await self._client.request_room_key(event)
+            async with asyncio.timeout(30):
+                response = await self._client.request_room_key(event)
         except nio.LocalProtocolError:
             return  # already requested (nio persists outgoing key requests)
+        except TimeoutError:
+            logger.warning("Matrix room key request timed out")
+            return
         if isinstance(response, nio.ErrorResponse):
-            logger.warning("Room key request for session %s failed: %s", event.session_id, response)
+            logger.warning("Matrix room key request failed")
 
     async def _on_room_key(self, event) -> None:
         """A (forwarded) room key arrived: retry events waiting on that session."""
@@ -574,43 +498,33 @@ class MatrixMCPClient:
     ) -> None:
         if getattr(self._client, "olm", None) is None:
             return  # E2EE support not available (no olm/vodozemac)
-        if room_id is None:
-            cutoff = int(time.time() * 1000) - _UNDECRYPTED_RETENTION_MS
-            pruned = self._store.prune_undecrypted(cutoff)
-            if pruned:
-                logger.warning(
-                    "Giving up on %d encrypted events whose room keys never arrived", pruned
-                )
-        recovered = 0
+        self._store.prune_undecrypted(int(time.time() * 1000))
         for row in self._store.get_undecrypted(room_id, session_id):
             try:
-                if await self._retry_undecrypted_row(row):
-                    recovered += 1
+                await self._retry_undecrypted_row(row)
             except Exception:
-                logger.exception(
-                    "Failed to retry undecrypted event %s; dropping it", row["event_id"]
-                )
-                self._store.delete_undecrypted(row["event_id"])
-        if recovered:
-            logger.info("Decrypted and indexed %d previously undecryptable messages", recovered)
+                logger.exception("Failed to retry undecrypted event %s", row["event_id"])
+            self._mark_sync_activity()
 
-    async def _retry_undecrypted_row(self, row: dict) -> bool:
-        """Try to decrypt one stored event. Returns True if a text message was indexed."""
-        event = MegolmEvent.from_dict(json.loads(row["source"]))
+    async def _retry_undecrypted_row(self, row: dict) -> None:
+        try:
+            event = MegolmEvent.from_dict(json.loads(row["source"]))
+        except ValueError:
+            event = None
         if not isinstance(event, MegolmEvent):
+            logger.warning("Discarding malformed encrypted event %s", row["event_id"])
             self._store.delete_undecrypted(row["event_id"])
-            return False
+            return
         event.room_id = row["room_id"]
         try:
             decrypted = self._client.decrypt_event(event)
         except nio.EncryptionError:
-            return False  # key still missing; keep it for later
+            return  # key still missing; keep it for later
+        if isinstance(decrypted, RoomMessageText):
+            room = self._client.rooms.get(row["room_id"])
+            if room is None or not await self._on_message(room, decrypted):
+                return
         self._store.delete_undecrypted(row["event_id"])
-        room = self._client.rooms.get(row["room_id"])
-        if isinstance(decrypted, RoomMessageText) and room is not None:
-            await self._on_message(room, decrypted)
-            return True
-        return False
 
     async def _on_room_name(self, room: MatrixRoom, event) -> None:
         """Update the room's display name in the DB after a name/alias change."""
