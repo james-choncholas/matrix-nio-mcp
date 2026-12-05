@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 from pydantic import computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -36,6 +37,9 @@ class Settings(BaseSettings):
     webhook_bearer_token: str = ""
     webhook_prompt_header: str = "New Matrix messages:"  # appears once before all message lines
     webhook_prompt_per_msg: str = "{sender_name} ({sender}) in {room_name} ({room}): {message}"
+    # IANA zone used to render {timestamp} in WEBHOOK_PROMPT_PER_MSG. Read from
+    # the standard TZ env var; a leading ':' (libc syntax) is accepted.
+    tz: str = "UTC"
     webhook_model: str = "gpt-4o-mini"
     webhook_cooldown_seconds: float = 300.0  # fire LLM only after this many quiet seconds
     # Upper bound on how long any message may sit in the queue. Even if messages
@@ -50,9 +54,14 @@ class Settings(BaseSettings):
     backfill_pages_max: int = 10  # 0 = unlimited
     message_buffer_size: int = 500
     matrix_sync_timeout_ms: int = 30000
-    # /health returns 503 after this long without live sync progress. Also bounds
-    # the initial full-state /sync request; backfill runs separately.
+    # /health returns 503 after this long without live sync progress. Must exceed
+    # the /sync long-poll timeout, or an idle but healthy sync looks stale.
     health_max_sync_age_seconds: float = 300.0
+    # Upper bound on the initial full-state /sync request (nio disables the HTTP
+    # timeout for it). Deliberately separate from, and much larger than, the
+    # health threshold: large accounts can legitimately take minutes here, and a
+    # too-tight bound would make every restart fail the same way.
+    matrix_initial_sync_timeout_seconds: float = 1800.0
     sse_queue_maxsize: int = 100
     mcp_port: int = 8000
     mcp_session_timeout: int = 1800  # seconds; idle sessions are reaped after this long
@@ -78,12 +87,22 @@ class Settings(BaseSettings):
 
     @field_validator(
         "webhook_cooldown_seconds", "webhook_max_queue_seconds", "webhook_timeout_seconds",
-        "health_max_sync_age_seconds",
+        "health_max_sync_age_seconds", "matrix_initial_sync_timeout_seconds",
     )
     @classmethod
     def cooldown_must_be_positive(cls, v: float) -> float:
         if v <= 0:
             raise ValueError("must be a positive number")
+        return v
+
+    @field_validator("tz")
+    @classmethod
+    def tz_must_be_iana_zone(cls, v: str) -> str:
+        v = v.strip().lstrip(":") or "UTC"
+        try:
+            ZoneInfo(v)
+        except (ValueError, OSError, KeyError) as exc:  # ZoneInfoNotFoundError is a KeyError
+            raise ValueError(f"TZ must be an IANA time zone name, got {v!r}") from exc
         return v
 
     @field_validator("backfill_pages_max")
@@ -108,6 +127,17 @@ class Settings(BaseSettings):
             raise ValueError(
                 "MATRIX_KEY_BACKUP_FILE and MATRIX_KEY_BACKUP_PASSPHRASE "
                 "must be set together or not at all"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def health_age_must_exceed_sync_timeout(self) -> "Settings":
+        # A quiet room produces one /sync response per long-poll timeout, so the
+        # staleness threshold must leave headroom above it.
+        if self.health_max_sync_age_seconds <= self.matrix_sync_timeout_ms / 1000:
+            raise ValueError(
+                "HEALTH_MAX_SYNC_AGE_SECONDS must be greater than "
+                "MATRIX_SYNC_TIMEOUT_MS / 1000"
             )
         return self
 

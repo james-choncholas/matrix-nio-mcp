@@ -7,7 +7,7 @@ name = "nio-mcp"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "matrix-nio[e2e]>=0.21",
+    "matrix-nio[e2e]>=0.26",
     "mcp>=2.0,<3.0",
     "qdrant-client>=1.9",
     "openai>=1.30",
@@ -18,6 +18,7 @@ dependencies = [
     "httpx>=0.27",
     "anyio>=4.4",
     "sse-starlette>=2.1",
+    "tzdata>=2024.1",  # zoneinfo data for {timestamp}; slim images may lack /usr/share/zoneinfo
 ]
 
 [project.optional-dependencies]

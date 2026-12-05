@@ -225,6 +225,7 @@ async def test_lifespan_passes_webhook_settings_to_dispatcher():
     settings.webhook_timeout_seconds = 240.0
     settings.sse_queue_maxsize = 42
     settings.webhook_tools = '{"tool_ids": ["test"]}'
+    settings.tz = "America/New_York"
 
     webhook_dispatcher_ctor = MagicMock(return_value=fake_wd)
     llm_callback_client = MagicMock()
@@ -261,6 +262,7 @@ async def test_lifespan_passes_webhook_settings_to_dispatcher():
         max_queue_seconds=60.0,
         queue_maxsize=42,
         tools='{"tool_ids": ["test"]}',
+        timezone="America/New_York",
     )
 
 

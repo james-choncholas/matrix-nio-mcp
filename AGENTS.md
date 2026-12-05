@@ -24,7 +24,7 @@ tests/
 
 Entry point: `server.py:main()` starts a uvicorn/FastAPI server. The MCP protocol is served over Streamable HTTP at `/mcp` via `StreamableHTTPSessionManager`. A separate `/events` SSE endpoint streams live Matrix messages for webhook subscribers.
 
-Important server-level behavior: FastAPI startup does **not** wait for `MatrixMCPClient.start()` to finish. The lifespan creates the shared dependencies (`VectorStore`, `WebhookDispatcher`, `MatrixMCPClient`), starts the vector store and webhook dispatcher, then launches `matrix_client.start()` in a background task. This keeps the HTTP server responsive during long backfills. `/health` is therefore a **liveness** endpoint, not a "backfill complete" readiness check: it returns `200 {"status": "ok"}` while bootstrap/backfill is still running. It returns `503` if Matrix startup failed hard, or (once live sync has started) if `MatrixMCPClient.sync_health()` reports the live sync task is dead or there has been no sync progress for `HEALTH_MAX_SYNC_AGE_SECONDS`.
+Important server-level behavior: FastAPI startup does **not** wait for `MatrixMCPClient.start()` to finish. The lifespan creates the shared dependencies (`VectorStore`, `WebhookDispatcher`, `MatrixMCPClient`), starts the vector store and webhook dispatcher, then launches `matrix_client.start()` in a background task. This keeps the HTTP server responsive during long backfills. `/health` is therefore a **liveness** endpoint, not a "backfill complete" readiness check: it returns `200 {"status": "ok"}` while bootstrap/backfill is still running. It returns `503` if Matrix startup failed hard, or (once live sync has started) if `MatrixMCPClient.sync_health()` reports the live sync task is dead or there has been no sync progress for `HEALTH_MAX_SYNC_AGE_SECONDS`. Until the first live `/sync` response arrives (the catch-up after downtime, which nio sends with no HTTP timeout), the staleness limit is `MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS` instead, so a slow catch-up isn't killed and resent in a loop.
 
 ---
 
@@ -373,14 +373,13 @@ The text passed to the embedding model is `body` only. `sender_search` stores di
 
 ## E2EE notes
 
-- nio 0.26 uses `vodozemac`; E2EE is active whenever it is importable (including the local test environment). `sync_forever` already runs `keys_upload` / `keys_query` / `keys_claim` whenever `should_*` is true, and unknown sender devices are added to `users_for_key_query` by nio automatically.
+- nio ≥ 0.26 (pinned in `pyproject.toml`) uses `vodozemac` via `matrix-nio[e2e]`; no libolm/python-olm is needed. E2EE is active whenever vodozemac is importable, including the local `.venv`. `sync_forever` already runs `keys_upload` / `keys_query` / `keys_claim` whenever `should_*` is true, and unknown sender devices are added to `users_for_key_query` by nio automatically.
 - Receiving does not require device verification. nio decrypts Megolm from unverified devices.
 - Undecryptable live events arrive as `MegolmEvent` → `_on_undecryptable()`. SQLite retains the latest 10,000 pending events and expires rows after seven days. Nio tracks successful room-key requests, and later events can retry a failed request.
 - `RoomKeyEvent` / `ForwardedRoomKeyEvent` to-device callbacks retry that room and session. Startup retries all pending encrypted rows. Recovered text goes through `_on_message()`, and its ciphertext is removed after the message is durably handled.
 - nio only accepts `m.forwarded_room_key` from **our own, locally verified** devices (`_should_accept_forward`). Modern Element only answers key requests from cross-signed devices, and nio has no cross-signing. So in practice, keys are recovered only when the original sender shares the session late, or via the key-backup import. Senders that never share keys with this device (e.g. a device with "no Olm session") cannot be fixed client-side.
 - Backfilled or initial-sync encrypted history is **not** tracked in `undecrypted_events`. Use the key-backup import for history.
 
-- Requires `matrix-nio[e2e]` (installs `python-olm`) and the `libolm3` C library at runtime.
 - The Olm SQLite database lives at `MATRIX_STORE_PATH`. On a cold start (empty store), the database is created fresh by nio.
 - Historical encrypted messages cannot be decrypted on a new deployment — Olm session keys for past messages are not recoverable. New messages in encrypted rooms will work once device trust is established.
 - `MATRIX_DEVICE_ID` must not change between restarts. If it does, the Olm store's device identity no longer matches and E2EE will break.
@@ -389,7 +388,13 @@ The text passed to the embedding model is `body` only. `sender_search` stores di
 
 ## Running tests
 
-A pre-built `.venv` is checked in at the repo root. Use it directly — no setup needed:
+Tests use the `.venv` at the repo root (gitignored). If it is missing or its interpreter has moved, rebuild it:
+
+```bash
+python3 -m venv --clear .venv && .venv/bin/pip install -e '.[test]' respx
+```
+
+Then:
 
 ```bash
 # Unit tests — no external services
@@ -444,7 +449,8 @@ docker push gitea.choncholas.com/cloud/nio-mcp:main
 | `MCP_PORT` | `8000` | Port for the HTTP server; MCP at `/mcp`, Matrix event SSE at `/events` |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model name |
 | `EMBEDDING_VECTOR_SIZE` | `1536` | Must match the chosen model's output dimension; mismatch causes cryptic Qdrant errors |
-| `HEALTH_MAX_SYNC_AGE_SECONDS` | `300` | Live sync progress deadline for `/health` and initial full-state sync timeout |
+| `HEALTH_MAX_SYNC_AGE_SECONDS` | `300` | Live sync progress deadline for `/health`; validated to be greater than `MATRIX_SYNC_TIMEOUT_MS / 1000` |
+| `MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS` | `1800` | Timeout for the initial full-state `/sync` (nio disables the HTTP timeout for it), and the `/health` staleness limit until the first live `/sync` response arrives. Kept separate from the health threshold so slow first syncs on large accounts don't crash-loop |
 | `MATRIX_STORE_PATH` | `/tmp/nio_store` | Created automatically; use a volume in production. Also stores `buffer.json` (restart warm-start cache), `pending_index.json` (live-message retry journal), and `backfill_complete` (bootstrap sentinel) |
 
 ---

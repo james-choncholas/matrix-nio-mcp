@@ -49,6 +49,8 @@ def test_default_values(monkeypatch):
     assert s.backfill_pages_max == 10
     assert s.message_buffer_size == 500
     assert s.matrix_sync_timeout_ms == 30000
+    assert s.health_max_sync_age_seconds == 300.0
+    assert s.matrix_initial_sync_timeout_seconds == 1800.0
     assert s.sse_queue_maxsize == 100
     assert s.mcp_port == 8000
 
@@ -216,3 +218,50 @@ def test_ignored_rooms_comma_separated(monkeypatch):
 def test_ignored_rooms_trims_whitespace(monkeypatch):
     s = _make_settings(monkeypatch, {"IGNORED_ROOMS": " !abc:example.org , !def:example.org "})
     assert s.ignored_room_ids == frozenset({"!abc:example.org", "!def:example.org"})
+
+
+@pytest.mark.parametrize("field", ["HEALTH_MAX_SYNC_AGE_SECONDS", "MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_sync_deadlines_must_be_positive(monkeypatch, field, value):
+    for key, val in REQUIRED_ENV.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv(field, value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+@pytest.mark.parametrize("sync_timeout_ms", ["300000", "600000"])
+def test_health_age_must_exceed_sync_long_poll(monkeypatch, sync_timeout_ms):
+    # With the default 300s health threshold, a 300s+ long-poll would read as stale.
+    for key, val in REQUIRED_ENV.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv("MATRIX_SYNC_TIMEOUT_MS", sync_timeout_ms)
+    with pytest.raises(ValidationError, match="HEALTH_MAX_SYNC_AGE_SECONDS"):
+        Settings()
+
+
+def test_health_age_above_sync_long_poll_is_valid(monkeypatch):
+    s = _make_settings(
+        monkeypatch,
+        {"MATRIX_SYNC_TIMEOUT_MS": "300000", "HEALTH_MAX_SYNC_AGE_SECONDS": "301"},
+    )
+    assert s.health_max_sync_age_seconds == 301.0
+
+
+def test_tz_defaults_to_utc(monkeypatch):
+    monkeypatch.delenv("TZ", raising=False)
+    assert _make_settings(monkeypatch).tz == "UTC"
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("America/New_York", "America/New_York"),
+    (":America/New_York", "America/New_York"),  # libc-style leading colon
+])
+def test_tz_accepts_iana_names(monkeypatch, value, expected):
+    assert _make_settings(monkeypatch, {"TZ": value}).tz == expected
+
+
+@pytest.mark.parametrize("value", ["Not/AZone", "../etc/passwd"])
+def test_tz_rejects_unknown_zone(monkeypatch, value):
+    with pytest.raises(ValidationError, match="TZ"):
+        _make_settings(monkeypatch, {"TZ": value})

@@ -20,6 +20,7 @@ def _config(**overrides):
     cfg.matrix_sync_timeout_ms = 30000
     cfg.ignored_room_ids = frozenset()
     cfg.health_max_sync_age_seconds = 300.0
+    cfg.matrix_initial_sync_timeout_seconds = 1800.0
     for k, v in overrides.items():
         setattr(cfg, k, v)
     return cfg
@@ -195,6 +196,7 @@ async def test_sync_health_fails_when_sync_task_dead(tmp_path, nio_client):
 async def test_sync_health_fails_when_last_sync_is_stale(tmp_path, nio_client):
     c = _make(tmp_path, nio_client, health_max_sync_age_seconds=60.0)
     c._sync_task = asyncio.create_task(asyncio.Event().wait())
+    c._live_sync_responded = True
     nio_client.stop_sync_forever.side_effect = c._sync_task.cancel
     try:
         c._last_sync_activity = time.monotonic() - 61
@@ -205,6 +207,29 @@ async def test_sync_health_fails_when_last_sync_is_stale(tmp_path, nio_client):
         c._last_sync_activity = time.monotonic() - 61
         await c._on_sync_response(MagicMock(next_batch="s"))
         assert c.sync_health().ok
+    finally:
+        await c.stop()
+
+
+async def test_first_live_sync_uses_initial_sync_deadline(tmp_path, nio_client):
+    # The first live /sync is the catch-up after downtime and can be slow; it is
+    # judged against the initial-sync timeout, then the normal health threshold.
+    c = _make(
+        tmp_path, nio_client,
+        health_max_sync_age_seconds=60.0, matrix_initial_sync_timeout_seconds=600.0,
+    )
+    c._start_live_sync("s0")
+    nio_client.stop_sync_forever.side_effect = c._sync_task.cancel
+    try:
+        c._last_sync_activity = time.monotonic() - 300
+        assert c.sync_health().ok
+        c._last_sync_activity = time.monotonic() - 601
+        h = c.sync_health()
+        assert not h.ok and "No Matrix sync progress" in h.reason
+
+        await c._on_sync_response(MagicMock(next_batch="s1"))
+        c._last_sync_activity = time.monotonic() - 61
+        assert not c.sync_health().ok
     finally:
         await c.stop()
 

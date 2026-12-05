@@ -310,6 +310,7 @@ def make_matrix_config(tmp_path):
             message_buffer_size=message_buffer_size,
             matrix_sync_timeout_ms=matrix_sync_timeout_ms,
             health_max_sync_age_seconds=300,
+            matrix_initial_sync_timeout_seconds=1800,
             ignored_room_ids=set(),
         )
 

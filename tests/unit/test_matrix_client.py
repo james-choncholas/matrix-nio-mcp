@@ -31,9 +31,8 @@ def _make_config(
     cfg.message_buffer_size = message_buffer_size
     cfg.matrix_sync_timeout_ms = matrix_sync_timeout_ms
     cfg.ignored_room_ids = ignored_room_ids
-    cfg.sync_stall_timeout_seconds = 180.0
-    cfg.sync_restart_backoff_max_seconds = 300.0
     cfg.health_max_sync_age_seconds = 300.0
+    cfg.matrix_initial_sync_timeout_seconds = 1800.0
     return cfg
 
 
@@ -239,7 +238,7 @@ async def test_failed_initial_sync_does_not_start_backfill(
 ):
     cfg = _make_config()
     cfg.matrix_store_path = str(tmp_path)
-    cfg.health_max_sync_age_seconds = 0.01
+    cfg.matrix_initial_sync_timeout_seconds = 0.01
     mock_nio_client.loaded_sync_token = None
     c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
     if hangs:

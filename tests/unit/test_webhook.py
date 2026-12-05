@@ -4,6 +4,8 @@ from typing import Any, Mapping
 
 import pytest
 
+from zoneinfo import ZoneInfo
+
 from nio_mcp.models import MessageRecord
 from nio_mcp.webhook import WebhookDispatcher, _render_per_msg, _render_prompt
 
@@ -128,6 +130,36 @@ def test_render_per_msg_all_placeholders():
         "{sender_name} ({sender}) in {room_name} ({room}): {message}", RECORD
     )
     assert result == "Alice (@alice:example.org) in Test Room (!room:example.org): Hello"
+
+
+def test_render_per_msg_timestamp_defaults_to_utc():
+    # RECORD.timestamp = 1700000000000 ms = Tue 2023-11-14 22:13:20 UTC
+    assert _render_per_msg("[{timestamp}] {message}", RECORD) == "[Tue 2023-11-14 22:13 UTC] Hello"
+
+
+def test_render_per_msg_timestamp_in_local_zone():
+    tz = ZoneInfo("America/New_York")
+    assert _render_per_msg("{timestamp}", RECORD, tz) == "Tue 2023-11-14 17:13 EST"
+
+
+def test_render_per_msg_timestamp_in_body_not_expanded():
+    record = MessageRecord(
+        event_id="$x", room_id="!r", room_name="R", sender="@a", sender_name="A",
+        body="literal {timestamp}", timestamp=0,
+    )
+    assert _render_per_msg("{message}", record) == "literal {timestamp}"
+
+
+async def test_dispatcher_renders_timestamp_in_configured_zone():
+    client = FakeLLMClient()
+    dispatcher = WebhookDispatcher(
+        llm_client=client,
+        prompt_header="",
+        prompt_per_msg="{timestamp}: {message}",
+        timezone="America/New_York",
+    )
+    await dispatcher._call_llm([RECORD])
+    assert client.calls[0]["prompt"] == "Tue 2023-11-14 17:13 EST: Hello"
 
 
 def test_render_per_msg_subset_of_placeholders():

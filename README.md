@@ -10,7 +10,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Matrix](
 - **`get_room_info`** — return the friendly display name and full member list (MXID + display name) for a room
 - **`send_message`** — send a text message to any joined room
 - **LLM callback** — call any OpenAI-compatible endpoint with a configurable prompt after a cooldown period; multiple messages are batched; also stream events via SSE
-- **E2EE support** — works with encrypted rooms via libolm
+- **E2EE support** — works with encrypted rooms via vodozemac (`matrix-nio[e2e]` ≥ 0.26)
 - **Backfill on startup** — indexes historical messages from all joined rooms before going live
 
 ## Requirements
@@ -55,6 +55,7 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | `WEBHOOK_BEARER_TOKEN` | no | — | Bearer token sent in the `Authorization` header |
 | `WEBHOOK_PROMPT_HEADER` | no | `New Matrix messages:` | Text prepended once before all per-message lines |
 | `WEBHOOK_PROMPT_PER_MSG` | no | `{sender_name} ({sender}) in {room_name} ({room}): {message}` | Template rendered once per buffered message |
+| `TZ` | no | `UTC` | IANA time zone for the `{timestamp}` prompt placeholder |
 | `WEBHOOK_MODEL` | no | `gpt-4o-mini` | Model name passed to the LLM |
 | `WEBHOOK_COOLDOWN_SECONDS` | no | `300` | Seconds of silence before the LLM is called; multiple messages within the window are batched |
 | `WEBHOOK_MAX_QUEUE_SECONDS` | no | `900` | Upper bound on how long a message may sit in the queue; forces the batch out even if messages keep resetting the cooldown. Should be ≥ `WEBHOOK_COOLDOWN_SECONDS` |
@@ -64,7 +65,8 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | `BACKFILL_PAGES_MAX` | no | `10` | Maximum backfill pages per room; `0` = full history |
 | `MESSAGE_BUFFER_SIZE` | no | `500` | In-memory ring buffer size for `get_recent_messages` |
 | `MATRIX_SYNC_TIMEOUT_MS` | no | `30000` | Matrix `/sync` long-poll timeout in milliseconds |
-| `HEALTH_MAX_SYNC_AGE_SECONDS` | no | `300` | Live sync progress deadline for `/health` and timeout for the initial full-state Matrix sync |
+| `HEALTH_MAX_SYNC_AGE_SECONDS` | no | `300` | Live sync progress deadline for `/health`; must be greater than `MATRIX_SYNC_TIMEOUT_MS / 1000` |
+| `MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS` | no | `1800` | Timeout for the initial full-state Matrix sync (first boot or backfill retry), and the `/health` staleness limit until the first live sync response after startup |
 | `SSE_QUEUE_MAXSIZE` | no | `100` | Per-subscriber SSE event queue cap (oldest dropped when full) |
 | `MCP_PORT` | no | `8000` | Port for the HTTP server; MCP at `/mcp`, Matrix event SSE at `/events`, health at `/health` |
 | `HTTP_AUTH_TOKEN` | no | — | If set, requires `Authorization: Bearer <token>` for all endpoints |
@@ -218,6 +220,7 @@ changing Matrix event collection, batching, or prompt rendering.
 | `{sender}` | MXID of the sender |
 | `{room_name}` | Display name of the room |
 | `{room}` | Room MXID |
+| `{timestamp}` | When the message was sent, e.g. `Fri 2026-12-04 10:30 EST`, in the zone given by `TZ` (default UTC). Lets the model resolve relative dates and spot messages delivered late, e.g. after downtime |
 
 Example:
 ```
@@ -248,7 +251,7 @@ curl http://localhost:8000/health
 # {"status":"ok"}
 ```
 
-`/health` returns `200` during startup and backfill. It returns `503` if Matrix startup fails, the live sync task exits, or live sync makes no progress for `HEALTH_MAX_SYNC_AGE_SECONDS`. In Kubernetes, the liveness probe restarts the process. The initial full-state sync request uses the same timeout, and room-history backfill can continue while the endpoint returns `200`.
+`/health` returns `200` during startup and backfill. It returns `503` if Matrix startup fails, the live sync task exits, or live sync makes no progress for `HEALTH_MAX_SYNC_AGE_SECONDS` (`MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS` until the first live sync response after startup, since catching up after downtime can be slow). In Kubernetes, the liveness probe restarts the process. The initial full-state sync request is bounded separately by `MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS`, and room-history backfill can continue while the endpoint returns `200`.
 
 ## Architecture
 

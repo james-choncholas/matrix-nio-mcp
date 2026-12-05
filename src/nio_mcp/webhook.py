@@ -2,12 +2,15 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime, tzinfo
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from nio_mcp.llm_callback import LLMCallbackClient
 from nio_mcp.models import MessageRecord
 
-_PER_MSG_RE = re.compile(r"\{(message|sender_name|sender|room_name|room)\}")
+_PER_MSG_RE = re.compile(r"\{(message|sender_name|sender|room_name|room|timestamp)\}")
+_UTC = ZoneInfo("UTC")
 
 logger = logging.getLogger(__name__)
 
@@ -18,10 +21,19 @@ def _record_to_json(record: MessageRecord) -> str:
     return json.dumps(record.to_dict())
 
 
-def _render_per_msg(template: str, record: MessageRecord) -> str:
+def _format_timestamp(timestamp_ms: int, tz: tzinfo) -> str:
+    """Render a Matrix origin_server_ts (Unix ms) as e.g. 'Fri 2026-12-04 10:30 EST'.
+
+    The weekday and zone help the LLM resolve relative dates ("tomorrow",
+    "next Friday") and recognise messages that arrived late, e.g. after downtime.
+    """
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz).strftime("%a %Y-%m-%d %H:%M %Z")
+
+
+def _render_per_msg(template: str, record: MessageRecord, tz: tzinfo = _UTC) -> str:
     """Expand per-message placeholders for a single record.
 
-    Placeholders: {message}, {sender_name}, {sender}, {room_name}, {room}
+    Placeholders: {message}, {sender_name}, {sender}, {room_name}, {room}, {timestamp}
     Single-pass regex sub so braces inside message bodies are never re-interpreted.
     """
     replacements = {
@@ -31,12 +43,16 @@ def _render_per_msg(template: str, record: MessageRecord) -> str:
         "room_name": record.room_name,
         "room": record.room_id,
     }
+    if "{timestamp}" in template:
+        replacements["timestamp"] = _format_timestamp(record.timestamp, tz)
     return _PER_MSG_RE.sub(lambda m: replacements[m.group(1)], template)
 
 
-def _render_prompt(header: str, per_msg_template: str, records: list[MessageRecord]) -> str:
+def _render_prompt(
+    header: str, per_msg_template: str, records: list[MessageRecord], tz: tzinfo = _UTC
+) -> str:
     """Build the full LLM user message: header (once) then per-message lines."""
-    lines = [_render_per_msg(per_msg_template, r) for r in records]
+    lines = [_render_per_msg(per_msg_template, r, tz) for r in records]
     if header:
         return header + "\n" + "\n".join(lines)
     return "\n".join(lines)
@@ -53,8 +69,10 @@ class WebhookDispatcher:
         max_queue_seconds: float = 900.0,
         queue_maxsize: int = 100,
         tools: str = "",
+        timezone: str = "UTC",
     ) -> None:
         self._llm_client = llm_client
+        self._tz = ZoneInfo(timezone)
         self._prompt_header = prompt_header
         self._prompt_per_msg = prompt_per_msg
         self._model = model
@@ -160,7 +178,7 @@ class WebhookDispatcher:
     async def _call_llm(self, records: list[MessageRecord]) -> None:
         if self._llm_client is None:
             return
-        content = _render_prompt(self._prompt_header, self._prompt_per_msg, records)
+        content = _render_prompt(self._prompt_header, self._prompt_per_msg, records, self._tz)
         result = await self._llm_client.run(
             model=self._model,
             prompt=content,

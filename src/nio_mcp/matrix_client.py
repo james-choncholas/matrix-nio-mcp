@@ -63,6 +63,9 @@ class MatrixMCPClient:
         self._client: Optional[AsyncClient] = None
         self._sync_task: Optional[asyncio.Task] = None
         self._last_sync_activity: Optional[float] = None  # time.monotonic()
+        # False until the first live /sync response arrives. That first request is
+        # the catch-up after downtime and nio sends it with no HTTP timeout.
+        self._live_sync_responded = False
         self._store = MessageStore(
             os.path.join(config.matrix_store_path, "nio_mcp.db")
         )
@@ -130,8 +133,8 @@ class MatrixMCPClient:
                 self._client.loaded_sync_token = ""
 
             logger.info("Performing initial sync to anchor timeline position")
-            # nio disables the HTTP timeout on a full-state sync.
-            async with asyncio.timeout(self._config.health_max_sync_age_seconds):
+            # nio disables the HTTP timeout on a full-state sync, so bound it here.
+            async with asyncio.timeout(self._config.matrix_initial_sync_timeout_seconds):
                 initial_sync = await self._client.sync(full_state=True)
             if isinstance(initial_sync, nio.ErrorResponse):
                 raise RuntimeError("Matrix initial sync failed")
@@ -171,6 +174,11 @@ class MatrixMCPClient:
 
         Before live sync starts (initial sync / backfill still running) this
         reports ok, so a long bootstrap does not fail liveness checks.
+
+        Until the first live /sync response arrives, staleness is measured against
+        MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS instead of HEALTH_MAX_SYNC_AGE_SECONDS:
+        after long downtime the homeserver may need minutes to build the catch-up
+        response, and restarting would only resend the same request.
         """
         if self._sync_task is None:
             return SyncHealth(ok=True)
@@ -183,7 +191,12 @@ class MatrixMCPClient:
             return SyncHealth(
                 ok=False, reason="Matrix sync loop is not running", last_sync_age_seconds=age
             )
-        if age is not None and age > self._config.health_max_sync_age_seconds:
+        max_age = (
+            self._config.health_max_sync_age_seconds
+            if self._live_sync_responded
+            else self._config.matrix_initial_sync_timeout_seconds
+        )
+        if age is not None and age > max_age:
             return SyncHealth(
                 ok=False,
                 reason=f"No Matrix sync progress for {age:.0f}s",
@@ -355,6 +368,7 @@ class MatrixMCPClient:
     # -------------------------------------------------------------------------
 
     def _start_live_sync(self, since: str) -> None:
+        self._live_sync_responded = False
         self._register_callbacks()
         self._mark_sync_activity()
         self._sync_task = asyncio.create_task(self._run_live_sync(since))
@@ -406,6 +420,7 @@ class MatrixMCPClient:
         self._last_sync_activity = time.monotonic()
 
     async def _on_sync_response(self, _response: SyncResponse) -> None:
+        self._live_sync_responded = True
         self._mark_sync_activity()
         self._store.prune_undecrypted(int(time.time() * 1000))
         logger.debug("Matrix sync completed")

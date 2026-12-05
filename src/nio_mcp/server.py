@@ -291,6 +291,7 @@ async def lifespan(app: FastAPI):
         max_queue_seconds=settings.webhook_max_queue_seconds,
         queue_maxsize=settings.sse_queue_maxsize,
         tools=settings.webhook_tools,
+        timezone=settings.tz,
     )
     matrix_client = MatrixMCPClient(
         config=settings,
