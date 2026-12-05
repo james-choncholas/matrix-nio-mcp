@@ -232,6 +232,7 @@ async def test_search_messages_reports_ambiguous_names(mock_embedding_and_store,
 async def test_send_message_delegates_to_client(mock_matrix_client):
     settings = MagicMock()
     settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset()
     with patch("nio_mcp.server.get_settings", return_value=settings):
         data = await _call("send_message", {"room_id": "!r:x", "body": "Hi!"})
     mock_matrix_client.send_message.assert_called_once_with(room_id="!r:x", body="Hi!")
@@ -245,6 +246,27 @@ async def test_send_message_disabled_by_default(mock_matrix_client):
         data = await _call("send_message", {"room_id": "!r:x", "body": "Hi!"}, expect_error=True)
     mock_matrix_client.send_message.assert_not_called()
     assert "error" in data
+
+
+async def test_send_message_to_allowlisted_room_delegates_to_client(mock_matrix_client):
+    settings = MagicMock()
+    settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset({"!ok:x"})
+    with patch("nio_mcp.server.get_settings", return_value=settings):
+        data = await _call("send_message", {"room_id": "!ok:x", "body": "Hi!"})
+    mock_matrix_client.send_message.assert_called_once_with(room_id="!ok:x", body="Hi!")
+    assert data["event_id"] == "$sent:example.org"
+
+
+async def test_send_message_to_room_outside_allowlist_is_rejected(mock_matrix_client):
+    settings = MagicMock()
+    settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset({"!ok:x"})
+    with patch("nio_mcp.server.get_settings", return_value=settings):
+        data = await _call("send_message", {"room_id": "!other:x", "body": "Hi!"}, expect_error=True)
+    mock_matrix_client.send_message.assert_not_called()
+    assert "!other:x is not allowed" in data["error"]
+    assert "!ok:x" in data["error"]
 
 
 async def test_get_message_context_delegates_to_client(mock_matrix_client):
@@ -318,10 +340,34 @@ async def test_list_tools_returns_result_type_and_hides_send_message_by_default(
 async def test_list_tools_includes_send_message_when_enabled():
     settings = MagicMock()
     settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset()
     with patch("nio_mcp.server.get_settings", return_value=settings):
         result = await server_module.list_tools(_ctx(), None)
 
     assert "send_message" in [t.name for t in result.tools]
+
+
+async def test_list_tools_send_message_has_no_room_enum_without_allowlist():
+    settings = MagicMock()
+    settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset()
+    with patch("nio_mcp.server.get_settings", return_value=settings):
+        result = await server_module.list_tools(_ctx(), None)
+
+    tool = next(t for t in result.tools if t.name == "send_message")
+    assert "enum" not in tool.input_schema["properties"]["room_id"]
+
+
+async def test_list_tools_send_message_restricts_room_id_to_allowlist():
+    settings = MagicMock()
+    settings.allow_send_message = True
+    settings.send_message_allowed_room_ids = frozenset({"!b:x", "!a:x"})
+    with patch("nio_mcp.server.get_settings", return_value=settings):
+        result = await server_module.list_tools(_ctx(), None)
+
+    tool = next(t for t in result.tools if t.name == "send_message")
+    assert tool.input_schema["properties"]["room_id"]["enum"] == ["!a:x", "!b:x"]
+    assert "!a:x, !b:x" in tool.description
 
 
 async def test_handlers_are_wired_into_the_server(mock_matrix_client):

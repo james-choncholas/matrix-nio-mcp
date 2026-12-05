@@ -119,15 +119,21 @@ async def list_tools(
         )
     )
     if settings.allow_send_message:
+        allowed = sorted(settings.send_message_allowed_room_ids)
+        room_id_schema: dict = {"type": "string", "description": "Target room ID"}
+        description = "Send a text message to a Matrix room."
+        if allowed:
+            room_id_schema["enum"] = allowed
+            description += " Only these rooms are allowed: " + ", ".join(allowed) + "."
         tools.append(
             types.Tool(
                 name="send_message",
-                description="Send a text message to a Matrix room.",
+                description=description,
                 input_schema={
                     "type": "object",
                     "required": ["room_id", "body"],
                     "properties": {
-                        "room_id": {"type": "string", "description": "Target room ID"},
+                        "room_id": room_id_schema,
                         "body": {"type": "string", "description": "Message text"},
                     },
                 },
@@ -225,9 +231,21 @@ async def call_tool(
             return _json_response([r.to_dict() for r in results])
 
         if name == "send_message":
-            if not get_settings().allow_send_message:
+            settings = get_settings()
+            if not settings.allow_send_message:
                 return _json_response(
                     {"error": "send_message is disabled; set ALLOW_SEND_MESSAGE=true to enable"},
+                    is_error=True,
+                )
+            allowed = settings.send_message_allowed_room_ids
+            if allowed and arguments["room_id"] not in allowed:
+                return _json_response(
+                    {
+                        "error": (
+                            f"send_message to {arguments['room_id']} is not allowed; "
+                            f"allowed rooms: {', '.join(sorted(allowed))}"
+                        )
+                    },
                     is_error=True,
                 )
             result = await matrix_client.send_message(

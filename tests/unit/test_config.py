@@ -220,6 +220,20 @@ def test_ignored_rooms_trims_whitespace(monkeypatch):
     assert s.ignored_room_ids == frozenset({"!abc:example.org", "!def:example.org"})
 
 
+# --- SEND_MESSAGE_ALLOWED_ROOMS ---
+
+def test_send_message_allowed_rooms_default_is_empty(monkeypatch):
+    s = _make_settings(monkeypatch)
+    assert s.send_message_allowed_room_ids == frozenset()
+
+
+def test_send_message_allowed_rooms_parses_and_trims(monkeypatch):
+    s = _make_settings(
+        monkeypatch, {"SEND_MESSAGE_ALLOWED_ROOMS": " !abc:example.org , !def:example.org ,"}
+    )
+    assert s.send_message_allowed_room_ids == frozenset({"!abc:example.org", "!def:example.org"})
+
+
 @pytest.mark.parametrize("field", ["HEALTH_MAX_SYNC_AGE_SECONDS", "MATRIX_INITIAL_SYNC_TIMEOUT_SECONDS"])
 @pytest.mark.parametrize("value", ["0", "-1"])
 def test_sync_deadlines_must_be_positive(monkeypatch, field, value):

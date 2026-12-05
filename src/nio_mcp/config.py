@@ -6,6 +6,10 @@ from pydantic import computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _split_room_ids(value: str) -> frozenset[str]:
+    return frozenset(r.strip() for r in value.split(",") if r.strip())
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -66,13 +70,21 @@ class Settings(BaseSettings):
     mcp_port: int = 8000
     mcp_session_timeout: int = 1800  # seconds; idle sessions are reaped after this long
     allow_send_message: bool = False  # set ALLOW_SEND_MESSAGE=true to enable
+    # SEND_MESSAGE_ALLOWED_ROOMS: comma-separated room IDs send_message may post to.
+    # Empty means any joined room (when ALLOW_SEND_MESSAGE is true).
+    send_message_allowed_rooms: str = ""
     http_auth_token: str = ""  # if set, require Bearer token in Authorization header
     ignored_rooms: str = ""  # IGNORED_ROOMS env var: comma-separated room IDs to skip
 
     @computed_field  # type: ignore[misc]
     @property
     def ignored_room_ids(self) -> frozenset[str]:
-        return frozenset(r.strip() for r in self.ignored_rooms.split(",") if r.strip())
+        return _split_room_ids(self.ignored_rooms)
+
+    @computed_field  # type: ignore[misc]
+    @property
+    def send_message_allowed_room_ids(self) -> frozenset[str]:
+        return _split_room_ids(self.send_message_allowed_rooms)
 
     @field_validator(
         "backfill_limit", "message_buffer_size", "matrix_sync_timeout_ms",
