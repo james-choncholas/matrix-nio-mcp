@@ -6,6 +6,9 @@ Run with:
     pytest tests/integration/ -v
 """
 import uuid
+from dataclasses import replace
+from math import sqrt
+
 import pytest
 from tests.integration.conftest import skip_if_no_qdrant, QDRANT_HOST, QDRANT_PORT
 from nio_mcp.vector_store import VectorStore
@@ -116,8 +119,11 @@ async def test_search_with_room_filter(store):
     import asyncio
     await asyncio.sleep(0.5)
 
-    results = await store.search(vec, limit=10, room_id="!room_a:x")
+    results = await store.search(vec, limit=10, room_ids=["!room_a:x"])
     assert all(r.room_id == "!room_a:x" for r in results)
+
+    results = await store.search(vec, limit=10, room_ids=["!room_a:x", "!room_b:x"])
+    assert {r1.event_id, r2.event_id} <= {r.event_id for r in results}
 
 
 @skip_if_no_qdrant
@@ -131,8 +137,11 @@ async def test_search_with_sender_filter(store):
     import asyncio
     await asyncio.sleep(0.5)
 
-    results = await store.search(vec, limit=10, sender="@alice:x")
+    results = await store.search(vec, limit=10, senders=["@alice:x"])
     assert all(r.sender == "@alice:x" for r in results)
+
+    results = await store.search(vec, limit=10, senders=["@alice:x", "@bob:x"])
+    assert {r1.event_id, r2.event_id} <= {r.event_id for r in results}
 
 
 @skip_if_no_qdrant
@@ -153,7 +162,7 @@ async def test_search_returns_correct_metadata(store):
 
 
 @skip_if_no_qdrant
-async def test_search_with_sender_query_matches_alias_variants(store):
+async def test_search_with_sender_id_matches_alias_variants(store):
     shared_sender = "@fred:x"
     r1 = MessageRecord(
         event_id="$event_alias_1:example.org",
@@ -190,7 +199,7 @@ async def test_search_with_sender_query_matches_alias_variants(store):
     import asyncio
     await asyncio.sleep(0.5)
 
-    results = await store.search(vec, limit=10, sender_query="Fred Flintstone")
+    results = await store.search(vec, limit=10, senders=[shared_sender])
     event_ids = {result.event_id for result in results}
     assert r1.event_id in event_ids
     assert r2.event_id in event_ids
@@ -198,7 +207,44 @@ async def test_search_with_sender_query_matches_alias_variants(store):
 
 
 @skip_if_no_qdrant
-async def test_scroll_with_sender_query_returns_matching_sender(store):
+async def test_hybrid_search_ranks_existing_keyword_and_semantic_matches_within_scope(store):
+    await store._client.delete_payload_index(COLLECTION, "body", wait=True)
+    literal = replace(make_record(50), body="Try Docker Compose first")
+    partial = replace(literal, event_id="$partial", body="Docker supports local Compose workflows")
+    semantic = replace(literal, event_id="$semantic", body="Run multiple container services together")
+    records = [(literal, 0.0), (partial, 0.65), (semantic, 0.9)]
+    records.extend(
+        (replace(literal, event_id=f"$distractor-{i}", body="Unrelated chat"), 0.7)
+        for i in range(24)
+    )
+    records.extend([
+        (replace(literal, event_id="$other_room", room_id="!other:x"), 1.0),
+        (replace(literal, event_id="$other_sender", sender="@bob:x"), 1.0),
+        (replace(literal, event_id="$too_late", timestamp=literal.timestamp + 1), 1.0),
+    ])
+    for record, score in records:
+        vector = [score, sqrt(1 - score ** 2)] + [0.0] * (VECTOR_SIZE - 2)
+        await store.upsert(record, vector)
+
+    await store.init_collection(vector_size=VECTOR_SIZE)
+    results = await store.search(
+        [1.0] + [0.0] * (VECTOR_SIZE - 1),
+        query="docker compose",
+        limit=3,
+        room_ids=[literal.room_id],
+        senders=[literal.sender],
+        after_ts=literal.timestamp,
+        before_ts=literal.timestamp,
+    )
+    assert [result.event_id for result in results] == [
+        literal.event_id, semantic.event_id, partial.event_id
+    ]
+    assert results[0].room_name == literal.room_name
+    assert results[0].score == pytest.approx(0.0)
+
+
+@skip_if_no_qdrant
+async def test_scroll_with_sender_id_returns_matching_sender(store):
     r1 = MessageRecord(
         event_id="$event_scroll_1:example.org",
         room_id="!room:x",
@@ -224,6 +270,6 @@ async def test_scroll_with_sender_query_returns_matching_sender(store):
     import asyncio
     await asyncio.sleep(0.5)
 
-    results = await store.scroll(limit=10, sender_query="fred")
+    results = await store.scroll(limit=10, senders=["@fred:x"])
     assert len(results) >= 1
     assert all(result.sender == "@fred:x" for result in results)

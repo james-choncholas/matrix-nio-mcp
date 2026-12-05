@@ -21,7 +21,7 @@ pytestmark = [
 
 
 async def _room_records(vector_store, room_id: str, limit: int = 100):
-    return await vector_store.scroll(limit=limit, room_id=room_id)
+    return await vector_store.scroll(limit=limit, room_ids=[room_id])
 
 
 async def _event_ids_in_store(vector_store, room_id: str, expected_ids: set[str], limit: int = 100):

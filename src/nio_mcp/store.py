@@ -39,6 +39,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_ts      ON messages (timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_room    ON messages (room_id);
 CREATE INDEX IF NOT EXISTS idx_messages_sender  ON messages (sender);
 CREATE INDEX IF NOT EXISTS idx_messages_pending ON messages (indexed) WHERE indexed = 0;
+-- Covering indexes so search-name lookups scan small index entries, not message bodies.
+CREATE INDEX IF NOT EXISTS idx_messages_room_names   ON messages (room_id, room_name);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_names ON messages (room_id, sender, sender_name);
 -- Live Megolm events nio could not decrypt yet (missing room key). Kept so they can
 -- be decrypted and indexed when the key arrives later, including after a restart.
 CREATE TABLE IF NOT EXISTS undecrypted_events (
@@ -165,6 +168,33 @@ class MessageStore:
             "SELECT mxid, display_name FROM members WHERE room_id = ?", (room_id,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_search_room_names(self) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            """SELECT room_id, room_name FROM messages
+               UNION
+               SELECT room_id, display_name FROM rooms
+               WHERE EXISTS (SELECT 1 FROM messages WHERE messages.room_id = rooms.room_id)"""
+        )
+        return [tuple(row) for row in rows]
+
+    def get_search_sender_names(self, room_ids: list[str] | None) -> list[tuple[str, str]]:
+        if room_ids is None:
+            room_filter, params = "1", ()
+        else:
+            room_filter = f"room_id IN ({', '.join('?' * len(room_ids))})"
+            params = (*room_ids, *room_ids)
+        rows = self._conn.execute(
+            f"""SELECT sender, sender_name FROM messages WHERE {room_filter}
+                UNION
+                SELECT mxid, display_name FROM members WHERE {room_filter}
+                AND EXISTS (
+                    SELECT 1 FROM messages
+                    WHERE messages.sender = members.mxid AND messages.room_id = members.room_id
+                )""",
+            params,
+        )
+        return [tuple(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Messages

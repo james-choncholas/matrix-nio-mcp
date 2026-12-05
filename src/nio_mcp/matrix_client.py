@@ -30,6 +30,7 @@ from nio_mcp.config import Settings
 from nio_mcp.embeddings import EmbeddingClient
 from nio_mcp.migrations import apply_sender_name, reconcile_sender_names
 from nio_mcp.models import MessageRecord
+from nio_mcp.search_names import resolve_names
 from nio_mcp.store import MessageStore
 from nio_mcp.vector_store import VectorStore
 from nio_mcp.webhook import WebhookDispatcher
@@ -301,6 +302,38 @@ class MatrixMCPClient:
         if info is None:
             return {"error": f"Room {room_id} not found"}
         return info
+
+    def resolve_search_scope(
+        self, room: str | None, room_id: str | None, sender: str | None
+    ) -> tuple[list[str] | None, list[str] | None]:
+        """Resolve search filters to Matrix IDs.
+
+        Each element is None when that filter is absent, otherwise the list of
+        matching IDs, which is empty when the name matches nothing.
+        """
+        room_ids = [room_id] if room_id else None
+        if room:
+            candidates = (
+                (identity, name) for identity, name in self._store.get_search_room_names()
+                if room_id is None or room_id == identity
+            )
+            room_ids = resolve_names(room, candidates, kind="room")
+            if not room_ids:
+                return [], None
+
+        senders = None
+        if sender and sender.startswith("@") and ":" in sender and not any(
+            char.isspace() for char in sender
+        ):
+            senders = [sender]
+        elif sender:
+            candidates = self._store.get_search_sender_names(room_ids)
+            candidates.extend(
+                (identity, self._sender_display_name(identity))
+                for identity in {identity for identity, _ in candidates}
+            )
+            senders = resolve_names(sender, candidates, kind="sender")
+        return room_ids, senders
 
     # -------------------------------------------------------------------------
     # Internal — startup helpers

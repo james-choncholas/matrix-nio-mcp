@@ -695,6 +695,60 @@ def test_get_room_info_raises_when_client_not_started(client):
         client.get_room_info("!room:example.org")
 
 
+def _add_chat(client, i, room_id, room_name, sender, sender_name):
+    client._store.upsert_room(room_id, room_name)
+    client._store.upsert_member(room_id, sender, sender_name)
+    client._store.insert_message(
+        MessageRecord(f"$event{i}", room_id, room_name, sender, sender_name, "hello", 1000)
+    )
+
+
+def test_resolve_search_scope_returns_every_bridged_identity(client):
+    chats = [
+        ("!fb:x", "Jeff Repko (FB)", "@facebook_1:x", "Jeff Repko (FB)"),
+        ("!imsg:x", "Jeff Repko", "@imessage_1:x", "Jeff Repko"),
+        ("!native:x", "Jeff Repko", "@jeff:matrix.org", "Jeff Repko"),
+        ("!club:x", "Pancake Club", "@bezos:x", "Jeff Bezos"),
+        ("!club:x", "Pancake Club", "@jsmith:x", "Jeffrey Smith"),
+    ]
+    for i, chat in enumerate(chats):
+        _add_chat(client, i, *chat)
+    repkos = ["@facebook_1:x", "@imessage_1:x", "@jeff:matrix.org"]
+    dms = ["!fb:x", "!imsg:x", "!native:x"]
+
+    assert client.resolve_search_scope(None, None, "jeff") == (None, sorted([*repkos, "@bezos:x"]))
+    assert client.resolve_search_scope(None, None, "Jeff Repko") == (None, repkos)
+    assert client.resolve_search_scope(None, None, "Jeff Repco") == (None, repkos)
+    # Prefix matches apply only when no name contains the whole word.
+    assert client.resolve_search_scope(None, None, "jeffr") == (None, ["@jsmith:x"])
+    assert client.resolve_search_scope("jeff", None, None) == (dms, None)
+    assert client.resolve_search_scope("jeff", None, "jeff") == (dms, repkos)
+    assert client.resolve_search_scope("jeff", "!fb:x", "jeff") == (["!fb:x"], ["@facebook_1:x"])
+    assert client.resolve_search_scope(None, "!club:x", "jeff") == (["!club:x"], ["@bezos:x"])
+    assert client.resolve_search_scope(None, None, "@someone:x") == (None, ["@someone:x"])
+
+
+def test_resolve_search_scope_rejects_overly_broad_names(client, monkeypatch):
+    monkeypatch.setattr("nio_mcp.search_names.MAX_NAME_MATCHES", 2)
+    for i in range(3):
+        _add_chat(client, i, f"!r{i}:x", f"Team {i}", f"@u{i}:x", "Sam")
+    with pytest.raises(ValueError, match="3 rooms match 'team'"):
+        client.resolve_search_scope("team", None, None)
+    with pytest.raises(ValueError, match="3 senders match 'sam'"):
+        client.resolve_search_scope(None, None, "sam")
+
+
+def test_resolve_search_scope_preserves_historical_names_and_rejects_weak_matches(client):
+    client._store.upsert_room("!r:x", "Platform Team")
+    client._store.insert_message(
+        MessageRecord("$event", "!r:x", "Tech Support", "@alice:x", "Alice Smith", "hello", 1000)
+    )
+    assert client.resolve_search_scope("Plat", None, "Allice Smith") == (["!r:x"], ["@alice:x"])
+    assert client.resolve_search_scope("Tech Support", None, "Alixe Smith") == (["!r:x"], ["@alice:x"])
+    assert client.resolve_search_scope("Platform Unknown", None, "@alice:x") == ([], None)
+    assert client.resolve_search_scope(None, "!r:x", "Alice Unknown") == (["!r:x"], [])
+
+
 # --- send_message ---
 
 async def test_send_message_calls_room_send(client, mock_nio_client):

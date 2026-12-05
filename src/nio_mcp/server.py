@@ -60,28 +60,27 @@ async def list_tools(
         types.Tool(
             name="search_messages",
             description=(
-                "Search indexed Matrix messages. Provide a natural-language query for semantic "
-                "similarity search, a sender name or MXID to narrow results, a room name to "
-                "filter by room, after_ts/before_ts (Unix ms) to filter by time, or any "
-                "combination of those. If no query is provided, returns up to limit messages in "
-                "reverse chronological order by timestamp (no similarity score). At least one of "
-                "query, sender, room, after_ts, or before_ts must be provided."
+                "Search indexed Matrix messages by keywords or meaning with query. Optionally "
+                "filter by sender name or MXID, room name or exact room_id, or time "
+                "(after_ts/before_ts in Unix ms). Provide at least one search field. "
+                "Without query, matches are returned newest first with a score of 0."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Natural-language search query; embedded with OpenAI and matched by cosine similarity"},
+                    "query": {"type": "string", "description": "Message text, keywords, or a natural-language description. Results combine literal matches and semantic similarity."},
                     "sender": {
                         "type": "string",
-                        "description": "Sender name or MXID. Full MXIDs (@alice:example.org) are matched exactly; short names ('alice') use fuzzy word search against the sender's MXID, display name, and localpart.",
+                        "description": "Full MXID (@alice:example.org) or a sender name. A name matches every sender whose name contains all its words (e.g. one person's bridged accounts); partial and close spellings are used only when nothing matches better.",
                     },
                     "room": {
                         "type": "string",
-                        "description": "Room display name or partial name (e.g. 'tech support'). Uses fuzzy word search against the room's display name.",
+                        "description": "Room display name. Matches every room whose name contains all its words; partial and close spellings are used only when nothing matches better.",
                     },
-                    "limit": {"type": "integer", "default": 10, "description": "Max results"},
-                    "after_ts": {"type": "integer", "description": "Only return messages after this timestamp (Unix milliseconds)"},
-                    "before_ts": {"type": "integer", "description": "Only return messages before this timestamp (Unix milliseconds)"},
+                    "room_id": {"type": "string", "description": "Exact Matrix room ID, as returned in search results."},
+                    "limit": {"type": "integer", "minimum": 1, "default": 10, "description": "Max results"},
+                    "after_ts": {"type": "integer", "description": "Earliest timestamp to include (Unix milliseconds)"},
+                    "before_ts": {"type": "integer", "description": "Latest timestamp to include (Unix milliseconds)"},
                 },
             },
         ),
@@ -161,15 +160,38 @@ async def call_tool(
             query = arguments.get("query", "").strip()
             sender = arguments.get("sender", "").strip()
             room = arguments.get("room", "").strip()
+            room_id = arguments.get("room_id", "").strip()
             limit = arguments.get("limit", 10)
             after_ts = arguments.get("after_ts")
             before_ts = arguments.get("before_ts")
 
-            if not query and not sender and not room and after_ts is None and before_ts is None:
+            if (
+                not any((query, sender, room, room_id))
+                and after_ts is None
+                and before_ts is None
+            ):
                 return _json_response(
-                    {"error": "Provide at least one of: query, sender, room, after_ts, before_ts"},
+                    {"error": "Provide a query, sender, room, room_id, after_ts, or before_ts"},
                     is_error=True,
                 )
+            if type(limit) is not int or limit < 1:
+                return _json_response({"error": "limit must be a positive integer"}, is_error=True)
+            if after_ts is not None and before_ts is not None and after_ts > before_ts:
+                return _json_response({"error": "after_ts must be at or before before_ts"}, is_error=True)
+            for field, value in (("sender", sender), ("room", room)):
+                if value and not any(char.isalnum() for char in value):
+                    return _json_response(
+                        {"error": f"{field} must include a letter or number"}, is_error=True
+                    )
+
+            try:
+                room_ids, senders = matrix_client.resolve_search_scope(
+                    room or None, room_id or None, sender or None
+                )
+            except ValueError as exc:
+                return _json_response({"error": str(exc)}, is_error=True)
+            if room_ids == [] or senders == []:
+                return _json_response([])
 
             settings = get_settings()
             vector_store = VectorStore(
@@ -178,30 +200,27 @@ async def call_tool(
                 collection=settings.qdrant_collection,
             )
 
-            if query:
-                embedding_client = EmbeddingClient(
-                    api_key=settings.openai_api_key,
-                    model=settings.embedding_model,
-                    dimensions=settings.embedding_vector_size,
-                    max_tokens=settings.embedding_max_tokens,
-                )
-                vector = await embedding_client.embed(query)
-                results = await vector_store.search(
-                    vector,
-                    limit=limit,
-                    sender_query=sender or None,
-                    room_query=room or None,
-                    after_ts=after_ts,
-                    before_ts=before_ts,
-                )
-            else:
-                results = await vector_store.scroll(
-                    limit=limit,
-                    sender_query=sender or None,
-                    room_query=room or None,
-                    after_ts=after_ts,
-                    before_ts=before_ts,
-                )
+            filters = {
+                "limit": limit,
+                "room_ids": room_ids,
+                "senders": senders,
+                "after_ts": after_ts,
+                "before_ts": before_ts,
+            }
+            try:
+                if query:
+                    embedding_client = EmbeddingClient(
+                        api_key=settings.openai_api_key,
+                        model=settings.embedding_model,
+                        dimensions=settings.embedding_vector_size,
+                        max_tokens=settings.embedding_max_tokens,
+                    )
+                    vector = await embedding_client.embed(query)
+                    results = await vector_store.search(vector, query=query, **filters)
+                else:
+                    results = await vector_store.scroll(**filters)
+            finally:
+                await vector_store.close()
 
             return _json_response([r.to_dict() for r in results])
 

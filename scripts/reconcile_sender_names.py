@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-off / repeatable reconciliation of message sender display names.
 
-Rewrites the `sender_name` (and derived `sender_search`) stored in SQLite and
+Rewrites the `sender_name` stored in SQLite and
 Qdrant for any message that was indexed with the MXID-localpart fallback before its
 author's real display name was known. Reads the current names from the member
 roster in the local SQLite store; no Matrix connection is required.

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from nio_mcp.migrations import apply_sender_name, reconcile_sender_names
 from nio_mcp.models import MessageRecord
 from nio_mcp.store import MessageStore
-from nio_mcp.vector_store import VectorStore, _sender_search_text
+from nio_mcp.vector_store import VectorStore
 
 
 ROOM = "!room:example.org"
@@ -90,8 +90,7 @@ async def test_vector_update_sender_name_sets_payload_by_filter(vector_store):
 
     client.set_payload.assert_awaited_once()
     kwargs = client.set_payload.await_args.kwargs
-    assert kwargs["payload"]["sender_name"] == "Alice"
-    assert kwargs["payload"]["sender_search"] == _sender_search_text(GHOST, "Alice")
+    assert kwargs["payload"] == {"sender_name": "Alice"}
     assert kwargs["collection_name"] == "test_col"
     assert kwargs["wait"] is True
     # Scoped to this sender in this room via a filter selector.

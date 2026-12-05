@@ -40,7 +40,7 @@ MatrixMCPClient
         └── LLMCallbackClient (currently OpenWebUIChatClient)
 ```
 
-`search_messages` is the one MCP tool that constructs its own `EmbeddingClient` and `VectorStore` per call rather than reusing the shared instances. This is intentional simplicity — searches are infrequent and the clients are stateless. When `query` is absent or whitespace-only, `EmbeddingClient` is not constructed at all and `VectorStore.scroll()` is called instead of `VectorStore.search()`; sender and time filters still apply through Qdrant payload filters.
+`search_messages` constructs its own `VectorStore` per call and closes it after use. A nonblank `query` uses `EmbeddingClient` and `VectorStore.search()` for keyword and semantic retrieval. Searches without a query use `VectorStore.scroll()` and skip embeddings. Sender, room, and time filters apply to both paths.
 
 ### Live message indexing flow
 
@@ -350,24 +350,24 @@ Collection name: `QDRANT_COLLECTION` (default `matrix_messages`).
 | Distance | Cosine |
 | Point ID | UUID derived from SHA-256 of `event_id` (first 16 bytes → UUID) — deterministic, so upserting the same event twice is idempotent |
 
-Payload stored per point: `event_id`, `room_id`, `sender` (Matrix ID), `sender_name` (display name), `sender_search` (flexible sender lookup text), `body`, `timestamp`.
+Payload stored per point includes `event_id`, `room_id`, `room_name`, `sender` (Matrix ID), `sender_name` (display name), `body`, and `timestamp`.
 
-The text passed to the embedding model is `body` only. `sender_search` stores display name, MXID, and localpart-derived aliases so `search_messages(sender=...)` can do flexible payload-text matching without polluting the semantic vector. `sender` (the raw Matrix ID) is kept separately for exact filters. Old records indexed before `sender_name` was added fall back to `sender` when read back.
+The text passed to the embedding model is `body` only. Search resolves room and sender names against SQLite metadata to lists of Matrix IDs, then filters Qdrant with `MatchAny` on `room_id` / `sender`. Old records lacking `room_name` or `sender_name` fall back to their IDs when read back.
 
 `init_collection()` is idempotent — checks existing collections before creating. Called once at startup before `matrix_client.start()`.
 
 ### Sender-name reconciliation
 
-`sender_name` is captured at index time from the current member roster, falling back to the MXID localpart when the display name isn't known yet (common for bridge ghost users whose profile propagates asynchronously). Two mechanisms keep that value fresh — both live in `migrations.py` and rewrite only the `sender_name`/`sender_search` payload fields (no re-embedding, since the vector derives from `body`):
+`sender_name` is captured at index time from the current member roster, falling back to the MXID localpart when the display name isn't known yet (common for bridge ghost users whose profile propagates asynchronously). Two mechanisms keep that value fresh. Both live in `migrations.py` and update `sender_name` without re-embedding:
 
 - **Startup reconciliation** — `reconcile_sender_names(store, vector_store)` runs on every `matrix_client.start()` (both the restart and fresh/retry branches, after `_retry_pending_index()`). It joins the `messages` table against the `members` roster and rewrites any message whose stored `sender_name` lags the known member name, in SQLite (`update_sender_name`) and Qdrant (`VectorStore.update_sender_name`, a filter-scoped `set_payload`). It is idempotent — a clean pass issues no writes — and skips fallback (localpart) member names so a real, already-stored name is never downgraded. Also exposed as a standalone one-off: `python scripts/reconcile_sender_names.py`.
 - **Live self-heal** — `_on_room_member` calls `apply_sender_name` whenever a member event carries a real display name, backfilling any earlier messages from that sender that were indexed with the fallback. It gates the Qdrant write on the SQLite rowcount (the two stores stay in lockstep), and only fires when the event actually carries a name, so a nameless membership event never overwrites a stored real name.
 
 ### `VectorStore` search vs scroll
 
-`search(vector, ...)` — cosine similarity search via Qdrant's `/search` endpoint. Accepts optional `after_ts` / `before_ts` (Unix ms) which become a `Range` filter on the `timestamp` payload field, combined with any `room_id` / `sender` exact filters and `sender_query` flexible full-text sender matching via `_build_filter()`.
+`search(vector, ...)` ranks matches by cosine similarity and, when given query text, boosts whole phrases and partial word matches. `scroll(...)` uses Qdrant's `/scroll` endpoint and returns `SearchResult` with `score=0.0` ordered by descending timestamp.
 
-`scroll(...)` — no query vector; uses Qdrant's `/scroll` endpoint. Called by `search_messages` when `query` is absent or whitespace-only. Returns `SearchResult` with `score=0.0`. Accepts the same filter params and orders results by `timestamp` descending.
+Both paths take `room_ids` / `senders` lists (`None` = no filter, `[]` = match nothing) and inclusive time bounds. `MatrixMCPClient.resolve_search_scope()` turns names into those lists via `search_names.resolve_names()`, which keeps **every** ID in the best tier: names containing all query words, then word prefixes, then a one-edit typo. Ties are deliberate — one person usually has several bridged MXIDs and DM rooms, and bridges append suffixes like "(FB)" — so extra words in a name never lower its tier. More than `MAX_NAME_MATCHES` (50) IDs raises `ValueError`, surfaced as a tool error. It uses the existing room, member, and message metadata, independent of the search query and time bounds. Keyword retrieval uses the `body` payload index built at startup from existing messages. Phrase matching requires Qdrant 1.15 or newer.
 
 ---
 

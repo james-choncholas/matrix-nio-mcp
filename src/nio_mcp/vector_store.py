@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import re
@@ -17,88 +18,8 @@ def _event_id_to_uuid(event_id: str) -> str:
     return str(uuid.UUID(bytes=digest))
 
 
-def _sender_search_text(sender: str, sender_name: str) -> str:
-    values: list[str] = []
-    seen: set[str] = set()
-
-    def add(value: Optional[str]) -> None:
-        if not value:
-            return
-        normalized = value.strip()
-        if not normalized:
-            return
-        key = normalized.casefold()
-        if key in seen:
-            return
-        seen.add(key)
-        values.append(normalized)
-
-    add(sender_name)
-    add(sender)
-    if sender.startswith("@"):
-        localpart = sender[1:].split(":", 1)[0]
-        add(localpart)
-        add(localpart.replace(".", " ").replace("_", " ").replace("-", " "))
-
-    return " ".join(values)
-
-
-def _room_search_text(room_name: str) -> str:
-    return room_name.strip()
-
-
-def _room_query_terms(room_query: str) -> list[str]:
-    normalized = room_query.strip().casefold()
-    if not normalized:
-        return []
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-
-    terms: list[str] = []
-    seen: set[str] = set()
-    for term in normalized.split(" "):
-        if not term or term in seen:
-            continue
-        seen.add(term)
-        terms.append(term)
-    return terms
-
-
-def _fuzzy_room_min_should(
-    room_query: str, match_count: int
-) -> Optional[qmodels.MinShould]:
-    terms = _room_query_terms(room_query)
-    if not terms:
-        return None
-    conditions = [
-        qmodels.FieldCondition(key="room_search", match=qmodels.MatchText(text=term))
-        for term in terms
-    ]
-    return qmodels.MinShould(
-        conditions=conditions,
-        min_count=max(1, min(match_count, len(conditions))),
-    )
-
-
-def _sender_query_terms(sender_query: str) -> list[str]:
-    normalized = sender_query.strip().casefold()
-    if not normalized:
-        return []
-    normalized = normalized.replace("@", " ").replace(":", " ")
-    normalized = normalized.replace(".", " ").replace("_", " ").replace("-", " ")
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-
-    terms: list[str] = []
-    seen: set[str] = set()
-    for term in normalized.split(" "):
-        if not term or term in seen:
-            continue
-        seen.add(term)
-        terms.append(term)
-    return terms
-
-
-def _looks_like_mxid(value: str) -> bool:
-    return value.startswith("@") and ":" in value and " " not in value
+def _body_words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.lower())
 
 
 def _room_condition(room_id: str) -> qmodels.FieldCondition:
@@ -109,29 +30,26 @@ def _exact_sender_condition(sender: str) -> qmodels.FieldCondition:
     return qmodels.FieldCondition(key="sender", match=qmodels.MatchValue(value=sender))
 
 
-def _timestamp_condition(
-    after_ts: Optional[int], before_ts: Optional[int]
-) -> qmodels.FieldCondition:
-    return qmodels.FieldCondition(
-        key="timestamp",
-        range=qmodels.Range(gte=after_ts, lte=before_ts),
-    )
+def _any_condition(key: str, values: list[str]) -> qmodels.FieldCondition:
+    return qmodels.FieldCondition(key=key, match=qmodels.MatchAny(any=values))
 
 
-def _fuzzy_sender_min_should(
-    sender_query: str, match_count: int
-) -> Optional[qmodels.MinShould]:
-    terms = _sender_query_terms(sender_query)
-    if not terms:
-        return None
-    conditions = [
-        qmodels.FieldCondition(key="sender_search", match=qmodels.MatchText(text=term))
-        for term in terms
-    ]
-    return qmodels.MinShould(
-        conditions=conditions,
-        min_count=max(1, min(match_count, len(conditions))),
-    )
+def _message_conditions(
+    room_ids: list[str] | None,
+    senders: list[str] | None,
+    after_ts: int | None,
+    before_ts: int | None,
+) -> list[qmodels.FieldCondition]:
+    conditions = []
+    if room_ids is not None:
+        conditions.append(_any_condition("room_id", room_ids))
+    if senders is not None:
+        conditions.append(_any_condition("sender", senders))
+    if after_ts is not None or before_ts is not None:
+        conditions.append(
+            qmodels.FieldCondition(key="timestamp", range=qmodels.Range(gte=after_ts, lte=before_ts))
+        )
+    return conditions
 
 
 class VectorStore:
@@ -164,21 +82,16 @@ class VectorStore:
         )
         await self._client.create_payload_index(
             collection_name=self._collection,
-            field_name="sender_search",
+            field_name="body",
             field_schema=qmodels.TextIndexParams(
                 type=qmodels.TextIndexType.TEXT,
                 tokenizer=qmodels.TokenizerType.WORD,
                 lowercase=True,
+                phrase_matching=True,
+                on_disk=True,
             ),
-        )
-        await self._client.create_payload_index(
-            collection_name=self._collection,
-            field_name="room_search",
-            field_schema=qmodels.TextIndexParams(
-                type=qmodels.TextIndexType.TEXT,
-                tokenizer=qmodels.TokenizerType.WORD,
-                lowercase=True,
-            ),
+            wait=True,
+            timeout=120,
         )
 
     async def upsert(self, record: MessageRecord, vector: list[float]) -> None:
@@ -189,10 +102,8 @@ class VectorStore:
                 "event_id": record.event_id,
                 "room_id": record.room_id,
                 "room_name": record.room_name,
-                "room_search": _room_search_text(record.room_name),
                 "sender": record.sender,
                 "sender_name": record.sender_name,
-                "sender_search": _sender_search_text(record.sender, record.sender_name),
                 "body": record.body,
                 "timestamp": record.timestamp,
             },
@@ -206,102 +117,15 @@ class VectorStore:
     async def update_sender_name(
         self, room_id: str, sender: str, sender_name: str
     ) -> None:
-        """Rewrite sender_name / sender_search on every indexed point from this
-        sender in this room, without re-embedding (the vector derives from body only).
-        """
+        """Update the display name on this sender's indexed messages in the room."""
         await self._client.set_payload(
             collection_name=self._collection,
-            payload={
-                "sender_name": sender_name,
-                "sender_search": _sender_search_text(sender, sender_name),
-            },
+            payload={"sender_name": sender_name},
             points=qmodels.Filter(
                 must=[_room_condition(room_id), _exact_sender_condition(sender)]
             ),
             wait=True,
         )
-
-    def _build_filter(
-        self,
-        room_id: Optional[str] = None,
-        sender: Optional[str] = None,
-        sender_query: Optional[str] = None,
-        sender_match_count: Optional[int] = None,
-        room_query: Optional[str] = None,
-        room_match_count: Optional[int] = None,
-        after_ts: Optional[int] = None,
-        before_ts: Optional[int] = None,
-    ) -> Optional[qmodels.Filter]:
-        conditions: list = []
-        min_should: Optional[qmodels.MinShould] = None
-        if room_id:
-            conditions.append(_room_condition(room_id))
-        if sender:
-            conditions.append(_exact_sender_condition(sender))
-        if after_ts is not None or before_ts is not None:
-            conditions.append(_timestamp_condition(after_ts, before_ts))
-        if sender_query:
-            stripped = sender_query.strip()
-            if _looks_like_mxid(stripped):
-                conditions.append(_exact_sender_condition(stripped))
-            else:
-                count = sender_match_count or len(_sender_query_terms(stripped))
-                min_should = _fuzzy_sender_min_should(stripped, count)
-        if room_query:
-            count = room_match_count or len(_room_query_terms(room_query.strip()))
-            room_ms = _fuzzy_room_min_should(room_query.strip(), count)
-            if room_ms:
-                if min_should is None:
-                    min_should = room_ms
-                else:
-                    # Both sender and room are fuzzy: nest room as a must condition
-                    conditions.append(qmodels.Filter(min_should=room_ms))
-
-        if not conditions and min_should is None:
-            return None
-        return qmodels.Filter(must=conditions or None, min_should=min_should)
-
-    def _candidate_filters(
-        self,
-        room_id: Optional[str] = None,
-        sender: Optional[str] = None,
-        sender_query: Optional[str] = None,
-        room_query: Optional[str] = None,
-        after_ts: Optional[int] = None,
-        before_ts: Optional[int] = None,
-    ) -> list[Optional[qmodels.Filter]]:
-        # Build fallback count sequences: strict (all terms) first, then any-one-term.
-        if sender_query and not _looks_like_mxid(sender_query.strip()):
-            s_terms = _sender_query_terms(sender_query)
-            sender_counts: list[Optional[int]] = [len(s_terms), 1] if len(s_terms) > 1 else [None]
-        else:
-            sender_counts = [None]
-
-        if room_query:
-            r_terms = _room_query_terms(room_query)
-            room_counts: list[Optional[int]] = [len(r_terms), 1] if len(r_terms) > 1 else [1]
-        else:
-            room_counts = [None]
-
-        filters: list[Optional[qmodels.Filter]] = []
-        seen: set[str] = set()
-        for s_count in sender_counts:
-            for r_count in room_counts:
-                f = self._build_filter(
-                    room_id=room_id,
-                    sender=sender,
-                    sender_query=sender_query,
-                    sender_match_count=s_count,
-                    room_query=room_query,
-                    room_match_count=r_count,
-                    after_ts=after_ts,
-                    before_ts=before_ts,
-                )
-                key = repr(f)
-                if key not in seen:
-                    seen.add(key)
-                    filters.append(f)
-        return filters
 
     @staticmethod
     def _results_from_hits(hits, default_score: float = 0.0) -> list[SearchResult]:
@@ -312,6 +136,7 @@ class VectorStore:
                 SearchResult(
                     event_id=p["event_id"],
                     room_id=p["room_id"],
+                    room_name=p.get("room_name") or p["room_id"],
                     sender=p["sender"],
                     sender_name=p.get("sender_name", p["sender"]),
                     body=p["body"],
@@ -347,69 +172,97 @@ class VectorStore:
             hits = response.points
         return self._results_from_hits(hits)
 
-    async def _merge_searches(
-        self,
-        filters: list[Optional[qmodels.Filter]],
-        search_fn,
-        limit: int,
-    ) -> list[SearchResult]:
-        results: list[SearchResult] = []
-        seen_event_ids: set[str] = set()
-
-        for query_filter in filters:
-            hits = await search_fn(limit, query_filter)
-            for hit in hits:
-                if hit.event_id in seen_event_ids:
-                    continue
-                seen_event_ids.add(hit.event_id)
-                results.append(hit)
-                if len(results) >= limit:
-                    return results
-
-        return results
-
-    async def _merge_scrolls(
-        self,
-        filters: list[Optional[qmodels.Filter]],
-        limit: int,
-    ) -> list[SearchResult]:
-        results: list[SearchResult] = []
-        seen_event_ids: set[str] = set()
-
-        for scroll_filter in filters:
-            hits = await self._scroll_once(limit, scroll_filter)
-            for hit in hits:
-                if hit.event_id in seen_event_ids:
-                    continue
-                seen_event_ids.add(hit.event_id)
-                results.append(hit)
-
-        results.sort(key=lambda result: result.timestamp, reverse=True)
-        return results[:limit]
-
     async def search(
         self,
         vector: list[float],
         limit: int = 10,
-        room_id: Optional[str] = None,
-        sender: Optional[str] = None,
-        sender_query: Optional[str] = None,
-        room_query: Optional[str] = None,
+        room_ids: Optional[list[str]] = None,
+        senders: Optional[list[str]] = None,
         after_ts: Optional[int] = None,
         before_ts: Optional[int] = None,
+        *,
+        query: str = "",
     ) -> list[SearchResult]:
-        filters = self._candidate_filters(room_id, sender, sender_query, room_query, after_ts, before_ts)
-        return await self._merge_searches(
-            filters,
-            lambda current_limit, query_filter: self._search_once(vector, current_limit, query_filter),
-            limit,
+        """Rank messages by similarity to vector, boosted by literal matches of query.
+
+        room_ids and senders keep messages matching any listed ID; None means
+        no filter and an empty list matches nothing.
+        """
+        if room_ids == [] or senders == []:
+            return []
+        conditions = _message_conditions(room_ids, senders, after_ts, before_ts)
+        scope = qmodels.Filter(must=conditions) if conditions else None
+        words = _body_words(query)
+        if not words:
+            return await self._search_once(vector, limit, scope)
+
+        # Candidate retrieval keeps literal hits eligible even when their
+        # vectors rank below the requested result limit.
+        phrase = qmodels.FieldCondition(key="body", match=qmodels.MatchPhrase(phrase=query))
+        phrase_filter = qmodels.Filter(
+            must=[*conditions, phrase]
+        )
+        terms = sorted(
+            dict.fromkeys(word for word in words if len(word) > 2), key=len, reverse=True
+        )[:12]
+        keyword_filters = [phrase_filter]
+        if len(terms) > 1:
+            keyword_filters.append(
+                qmodels.Filter(
+                    must=conditions or None,
+                    min_should=qmodels.MinShould(
+                        conditions=[
+                            qmodels.FieldCondition(key="body", match=qmodels.MatchText(text=term))
+                            for term in terms
+                        ],
+                        min_count=1 if len(terms) == 2 else 2,
+                    ),
+                )
+            )
+        candidate_limit = max(limit, 20)
+        async with asyncio.TaskGroup() as group:
+            semantic = group.create_task(self._search_once(vector, candidate_limit, scope))
+            keyword_tasks = [
+                group.create_task(self._scroll_points(candidate_limit, keyword_filter, ["event_id"]))
+                for keyword_filter in keyword_filters
+            ]
+
+        exact_ids = {point.payload["event_id"] for point in keyword_tasks[0].result()}
+        keyword_ids = {point.id for task in keyword_tasks for point in task.result()}
+        candidates = {hit.event_id: hit for hit in semantic.result()}
+        if keyword_ids:
+            # Score only the selected text matches, instead of running vector
+            # search over all rows satisfying a potentially broad text filter.
+            lexical_scope = qmodels.Filter(
+                must=[*conditions, qmodels.HasIdCondition(has_id=list(keyword_ids))]
+            )
+            for hit in await self._search_once(vector, len(keyword_ids), lexical_scope):
+                candidates[hit.event_id] = hit
+
+        exact = [candidates.pop(event_id) for event_id in exact_ids if event_id in candidates]
+        normalized_query = query.lower()
+        exact.sort(
+            key=lambda hit: (normalized_query in hit.body.lower(), hit.score, hit.timestamp, hit.event_id),
+            reverse=True,
         )
 
-    async def _scroll_once(
+        # For the remaining hits, let keyword overlap break near ties in
+        # cosine similarity without excluding paraphrases.
+        keywords = set(terms or words)
+        ranked = sorted(
+            candidates.values(),
+            key=lambda hit: hit.score + 0.1 * len(keywords.intersection(_body_words(hit.body)))
+            / len(keywords),
+            reverse=True,
+        )
+        return (exact + ranked)[:limit]
+
+    async def _scroll_points(
         self,
         limit: int,
-        scroll_filter: Optional[qmodels.Filter],
-    ) -> list[SearchResult]:
+        scroll_filter: qmodels.Filter | None,
+        with_payload: bool | list[str],
+    ) -> list[qmodels.Record]:
         points, _ = await self._client.scroll(
             collection_name=self._collection,
             scroll_filter=scroll_filter,
@@ -418,23 +271,26 @@ class VectorStore:
                 key="timestamp",
                 direction=qmodels.Direction.DESC,
             ),
-            with_payload=True,
+            with_payload=with_payload,
             with_vectors=False,
         )
-        return self._results_from_hits(points)
+        return points
 
     async def scroll(
         self,
         limit: int = 10,
-        room_id: Optional[str] = None,
-        sender: Optional[str] = None,
-        sender_query: Optional[str] = None,
-        room_query: Optional[str] = None,
+        room_ids: Optional[list[str]] = None,
+        senders: Optional[list[str]] = None,
         after_ts: Optional[int] = None,
         before_ts: Optional[int] = None,
     ) -> list[SearchResult]:
-        filters = self._candidate_filters(room_id, sender, sender_query, room_query, after_ts, before_ts)
-        return await self._merge_scrolls(filters, limit)
+        """Return matching messages newest first; filters behave as in search()."""
+        if room_ids == [] or senders == []:
+            return []
+        conditions = _message_conditions(room_ids, senders, after_ts, before_ts)
+        scope = qmodels.Filter(must=conditions) if conditions else None
+        points = await self._scroll_points(limit, scope, True)
+        return self._results_from_hits(points)
 
     async def close(self) -> None:
         await self._client.close()

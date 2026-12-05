@@ -24,6 +24,7 @@ class SearchResult:
     body: str
     timestamp: int
     score: float
+    room_name: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

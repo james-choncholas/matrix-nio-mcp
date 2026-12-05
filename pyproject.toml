@@ -9,7 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
     "matrix-nio[e2e]>=0.26",
     "mcp>=2.0,<3.0",
-    "qdrant-client>=1.9",
+    "qdrant-client>=1.15",
     "openai>=1.30",
     "tiktoken>=0.7",
     "fastapi>=0.111",

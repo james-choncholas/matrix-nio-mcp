@@ -37,6 +37,11 @@ def mock_matrix_client():
         return_value={"event": RECORD.to_dict(), "before": [], "after": []}
     )
     client.get_room_info = MagicMock(return_value=ROOM_INFO)
+    client.resolve_search_scope = MagicMock(
+        side_effect=lambda room, room_id, sender: (
+            [room_id] if room_id else None, [sender] if sender else None
+        )
+    )
     server_module.app.state.matrix_client = client
     yield client
     server_module.app.state.matrix_client = None
@@ -115,7 +120,8 @@ async def test_search_messages_embeds_and_searches(mock_embedding_and_store):
     emb.embed.assert_called_once_with("project meeting")
     _, kwargs = vs.search.call_args
     assert kwargs["limit"] == 5
-    assert kwargs["sender_query"] is None
+    assert kwargs["query"] == "project meeting"
+    assert kwargs["senders"] is None
     assert isinstance(data, list)
     assert data[0]["score"] == 0.99
 
@@ -128,12 +134,19 @@ async def test_search_messages_passes_timestamp_filters_to_search(mock_embedding
     assert kwargs["before_ts"] == 2000
 
 
-async def test_search_messages_passes_sender_query_to_search(mock_embedding_and_store):
+async def test_search_messages_uses_resolved_ids(mock_embedding_and_store, mock_matrix_client):
     emb, vs = mock_embedding_and_store
-    await _call("search_messages", {"query": "hello", "sender": "Fred Flintstone"})
+    mock_matrix_client.resolve_search_scope.side_effect = None
+    mock_matrix_client.resolve_search_scope.return_value = (["!r:x", "!r2:x"], ["@fred:x", "@fred:fb"])
+    await _call(
+        "search_messages",
+        {"query": "hello", "sender": "Fred Flintstone", "room": "Tech"},
+    )
+    mock_matrix_client.resolve_search_scope.assert_called_once_with("Tech", None, "Fred Flintstone")
     emb.embed.assert_called_once_with("hello")
     _, kwargs = vs.search.call_args
-    assert kwargs["sender_query"] == "Fred Flintstone"
+    assert kwargs["senders"] == ["@fred:x", "@fred:fb"]
+    assert kwargs["room_ids"] == ["!r:x", "!r2:x"]
 
 
 async def test_search_messages_time_only_uses_scroll(mock_embedding_and_store):
@@ -146,10 +159,10 @@ async def test_search_messages_time_only_uses_scroll(mock_embedding_and_store):
 
 async def test_search_messages_sender_only_uses_scroll(mock_embedding_and_store):
     emb, vs = mock_embedding_and_store
-    data = await _call("search_messages", {"sender": "fred"})
+    data = await _call("search_messages", {"sender": "@fred:x"})
     emb.embed.assert_not_called()
     _, kwargs = vs.scroll.call_args
-    assert kwargs["sender_query"] == "fred"
+    assert kwargs["senders"] == ["@fred:x"]
     assert isinstance(data, list)
 
 
@@ -163,6 +176,57 @@ async def test_search_messages_whitespace_query_uses_scroll(mock_embedding_and_s
     await _call("search_messages", {"query": "   ", "after_ts": 1700000000000})
     emb.embed.assert_not_called()
     vs.scroll.assert_called_once()
+
+
+async def test_search_messages_room_id_skips_embedding(mock_embedding_and_store):
+    emb, vs = mock_embedding_and_store
+    await _call("search_messages", {"room_id": "!r:x"})
+    emb.embed.assert_not_called()
+    vs.scroll.assert_awaited_once()
+    assert vs.scroll.call_args.kwargs["room_ids"] == ["!r:x"]
+
+
+@pytest.mark.parametrize("field", ["sender", "room"])
+async def test_search_messages_rejects_punctuation_only_filter(mock_embedding_and_store, field):
+    emb, vs = mock_embedding_and_store
+    data = await _call("search_messages", {field: "@@--"}, expect_error=True)
+    assert field in data["error"]
+    emb.embed.assert_not_awaited()
+    vs.scroll.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "error_field"),
+    [
+        ({"query": "docker", "limit": 0}, "limit"),
+        ({"after_ts": 2000, "before_ts": 1000}, "after_ts"),
+    ],
+)
+async def test_search_messages_validates_limits_and_ranges(mock_embedding_and_store, args, error_field):
+    _, vs = mock_embedding_and_store
+    data = await _call("search_messages", args, expect_error=True)
+    assert error_field in data["error"]
+    vs.scroll.assert_not_awaited()
+
+
+async def test_search_messages_does_not_search_when_name_is_unresolved(
+    mock_embedding_and_store, mock_matrix_client
+):
+    emb, vs = mock_embedding_and_store
+    mock_matrix_client.resolve_search_scope.side_effect = None
+    mock_matrix_client.resolve_search_scope.return_value = ([], None)
+    assert await _call("search_messages", {"query": "docker", "room": "unknown room"}) == []
+    emb.embed.assert_not_awaited()
+    vs.search.assert_not_awaited()
+
+
+async def test_search_messages_reports_ambiguous_names(mock_embedding_and_store, mock_matrix_client):
+    emb, vs = mock_embedding_and_store
+    mock_matrix_client.resolve_search_scope.side_effect = ValueError("60 rooms match")
+    result = await _call("search_messages", {"query": "docker", "room": "Tech"}, expect_error=True)
+    assert "60 rooms match" in result["error"]
+    emb.embed.assert_not_awaited()
+    vs.search.assert_not_awaited()
 
 
 async def test_send_message_delegates_to_client(mock_matrix_client):

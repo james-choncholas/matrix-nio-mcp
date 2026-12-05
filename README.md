@@ -5,7 +5,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Matrix](
 ## Features
 
 - **`get_recent_messages`** — fetch the most recent messages across all joined rooms, with optional filtering by exact MXID sender or room
-- **`search_messages`** — search indexed message history by semantic similarity (OpenAI embeddings + cosine similarity), fuzzy sender name, time range, or any combination
+- **`search_messages`** — search indexed message history by meaning, phrase, sender, room, time range, or any combination
 - **`get_message_context`** — retrieve messages surrounding a specific event (useful after a search hit)
 - **`get_room_info`** — return the friendly display name and full member list (MXID + display name) for a room
 - **`send_message`** — send a text message to any joined room
@@ -122,24 +122,23 @@ Returns the `k` most recent messages from the in-memory buffer (populated by bac
 
 ### `search_messages`
 
-Search indexed messages by semantic similarity, sender, time range, or any combination of those. At least one of `query`, `sender`, `after_ts`, or `before_ts` must be provided.
+Search indexed messages by meaning, phrase, sender, room, or time range. Supply at least one search field.
 
 ```json
 {
-  "query": "project standup notes",
-  "sender": "fred",
-  "limit": 10,
-  "after_ts": 1700000000000,
-  "before_ts": 1700086400000
+  "query": "docker compose",
+  "room_id": "!abc123:example.org",
+  "limit": 10
 }
 ```
 
-- **`query`** — natural-language search; embedded with OpenAI and matched by cosine similarity against Qdrant.
-- **`sender`** — fuzzy sender filter. A full MXID (`@alice:example.org`) is matched exactly; anything else (e.g. `alice`, `fred`) uses word search against the sender's MXID, display name, and localpart variants.
-- **`after_ts` / `before_ts`** — Unix millisecond timestamps (optional). Filter results to a time window.
-- If `query` is omitted, up to `limit` matching messages are returned newest-first by timestamp with `score: 0`.
+- **`query`** combines whole-word and phrase matching with semantic similarity using OpenAI embeddings. Literal matches rank first, and partial keyword overlap can boost related messages. Phrase matching is case-insensitive and uses punctuation as word boundaries.
+- **`sender`** accepts an exact MXID such as `@alice:example.org`, a display name, or a Matrix username. **`room`** accepts a room name, current or past. A name matches every sender or room whose name contains all of its words, so `"sender": "jeff"` covers one person's bridged Facebook, iMessage, and native Matrix accounts at once. Word prefixes, then a one-letter typo, are tried only when no name contains every word. A name matching more than 50 senders or rooms is rejected; narrow it or pass an exact MXID or **`room_id`**. A name that matches nothing returns no results.
+- **`after_ts`** and **`before_ts`** set inclusive Unix millisecond bounds. **`limit`** is a positive integer and defaults to 10.
 
-Returns the same message fields as `get_recent_messages` plus a `score` (cosine similarity, 0–1, or 0 for time-only queries). Use the returned `event_id` and `room_id` with `get_message_context` to retrieve surrounding messages.
+Every result includes the room name. With `query`, `score` remains the cosine similarity, while the result order also reflects keyword matches. Without `query`, matches are returned newest first with `score: 0`. Use a hit's `event_id` and `room_id` with `get_message_context` to retrieve surrounding messages.
+
+On upgrade, startup builds the phrase index from existing message bodies in Qdrant. This can extend startup on large collections. Phrase indexing requires Qdrant 1.15 or newer and uses the stored payload without re-embedding messages.
 
 ### `get_message_context`
 
