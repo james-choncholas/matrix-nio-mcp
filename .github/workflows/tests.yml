@@ -13,10 +13,6 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: Install system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git gcc libolm3 libolm-dev
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Set up Python
@@ -48,8 +44,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
               gcc \
               git \
-              libolm3 \
-              libolm-dev \
               ca-certificates \
               curl \
               gnupg
