@@ -38,7 +38,6 @@ from nio_mcp.webhook import WebhookDispatcher
 logger = logging.getLogger(__name__)
 
 _META_BACKFILL_COMPLETE = "backfill_complete"
-_META_MEMBER_NAMES_REPAIRED = "member_names_repaired"
 _META_KEY_BACKUP = "key_backup_imported"
 
 @dataclass(frozen=True)
@@ -107,7 +106,6 @@ class MatrixMCPClient:
         if stored_token and self._is_backfill_complete():
             # Restart: rooms are in the DB so send_message works immediately; resume
             # live sync from the stored token without re-running backfill.
-            await self._repair_member_names()
             self._restore_rooms_to_client()
             await self._retry_pending_index()
             await self._reconcile_sender_names()
@@ -143,7 +141,6 @@ class MatrixMCPClient:
                 raise RuntimeError("Matrix initial sync failed")
 
             await self._populate_rooms_from_sync(initial_sync)
-            self._store.set_meta(_META_MEMBER_NAMES_REPAIRED, "1")
 
             logger.info("Backfilling room history")
             await self._backfill(initial_sync)
@@ -364,29 +361,6 @@ class MatrixMCPClient:
                     or self._sender_display_name(mxid)
                 )
                 self._store.upsert_member(room_id, mxid, display_name)
-
-    async def _repair_member_names(self) -> None:
-        """Replace stored localpart fallbacks with members' current display names.
-
-        Runs once, before stored members are loaded into nio's rooms on restart.
-        """
-        if self._store.get_meta(_META_MEMBER_NAMES_REPAIRED) is not None:
-            return
-        try:
-            room_ids = self._store.get_rooms_with_fallback_member_names()
-            logger.info("Repairing member display names in %d room(s)", len(room_ids))
-            for room_id in room_ids:
-                response = await self._client.joined_members(room_id)
-                if isinstance(response, nio.ErrorResponse):
-                    logger.warning("Skipping member name repair for %s: %s", room_id, response)
-                    continue
-                for member in response.members:
-                    if member.display_name:
-                        self._store.upsert_member(room_id, member.user_id, member.display_name)
-        except Exception:
-            logger.exception("Member name repair failed; will retry on next start")
-            return
-        self._store.set_meta(_META_MEMBER_NAMES_REPAIRED, "1")
 
     def _restore_rooms_to_client(self) -> None:
         """Pre-populate nio's room dict from the DB so send_message works immediately
@@ -609,16 +583,17 @@ class MatrixMCPClient:
         mxid = event.state_key  # user whose membership changed
         membership = event.membership
         if membership == "join":
-            raw_name = event.content.get("displayname")
-            display_name = raw_name or self._sender_display_name(mxid)
+            # nio applies the event to room.users before callbacks run: an omitted
+            # displayname keeps the previous name and an explicit null clears it.
+            member = room.users.get(mxid)
+            name = member.display_name if member else None
             # Ensure the room row exists (it may not if we just joined a new room)
             self._store.upsert_room(room.room_id, room.display_name or room.room_id, room.encrypted)
-            self._store.upsert_member(room.room_id, mxid, display_name)
-            # Self-heal: a real name arriving now backfills any earlier messages that
-            # were indexed with the localpart fallback. Guard on raw_name so a missing
-            # name never downgrades an already-stored real display name.
-            if raw_name:
-                await self._heal_sender_name(room.room_id, mxid, raw_name)
+            self._store.upsert_member(room.room_id, mxid, name or self._sender_display_name(mxid))
+            # Self-heal: a real name backfills earlier messages indexed with the
+            # localpart fallback. Without a name, stored message labels are kept.
+            if name:
+                await self._heal_sender_name(room.room_id, mxid, name)
         elif membership in ("leave", "ban"):
             self._store.remove_member(room.room_id, mxid)
 
