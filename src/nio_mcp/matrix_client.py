@@ -585,15 +585,23 @@ class MatrixMCPClient:
         if membership == "join":
             # nio applies the event to room.users before callbacks run: an omitted
             # displayname keeps the previous name and an explicit null clears it.
+            # A restored fallback in room.users is not a name.
+            fallback = self._sender_display_name(mxid)
             member = room.users.get(mxid)
             name = member.display_name if member else None
+            if name == fallback:
+                name = None
             # Ensure the room row exists (it may not if we just joined a new room)
             self._store.upsert_room(room.room_id, room.display_name or room.room_id, room.encrypted)
-            self._store.upsert_member(room.room_id, mxid, name or self._sender_display_name(mxid))
-            # Self-heal: a real name backfills earlier messages indexed with the
-            # localpart fallback. Without a name, stored message labels are kept.
             if name:
+                self._store.upsert_member(room.room_id, mxid, name)
+                # Self-heal: a real name backfills earlier messages indexed with
+                # the localpart fallback.
                 await self._heal_sender_name(room.room_id, mxid, name)
+            elif "displayname" in event.content:
+                self._store.upsert_member(room.room_id, mxid, fallback)
+            else:
+                self._store.insert_member_if_missing(room.room_id, mxid, fallback)
         elif membership in ("leave", "ban"):
             self._store.remove_member(room.room_id, mxid)
 

@@ -207,6 +207,7 @@ async def test_lifespan_passes_webhook_settings_to_dispatcher():
     settings = MagicMock()
     settings.http_auth_token = ""
     settings.mcp_session_timeout = 1800
+    settings.nio_mcp_repair_member_names = False
     settings.openai_api_key = "sk-test"
     settings.embedding_model = "text-embedding-3-small"
     settings.embedding_vector_size = 1536
@@ -297,6 +298,7 @@ async def test_lifespan_does_not_block_on_matrix_startup():
     settings = MagicMock()
     settings.http_auth_token = ""
     settings.mcp_session_timeout = 1800
+    settings.nio_mcp_repair_member_names = False
     settings.embedding_vector_size = 1536
 
     with (
@@ -326,3 +328,48 @@ async def test_lifespan_does_not_block_on_matrix_startup():
 
     await asyncio.wait_for(cancelled.wait(), timeout=0.2)
     fake_mc.stop.assert_awaited_once()
+
+
+async def test_lifespan_repair_mode_runs_repair_without_matrix_sync():
+    fake_vs = MagicMock()
+    fake_vs.init_collection = AsyncMock()
+    fake_vs.close = AsyncMock()
+    fake_wd = MagicMock()
+    fake_wd.start = AsyncMock()
+    fake_wd.close = AsyncMock()
+    fake_mc = MagicMock()
+    fake_mc.start = AsyncMock()
+    fake_mc.stop = AsyncMock()
+    fake_mc.sync_health = MagicMock(return_value=SyncHealth(ok=True))
+    run_repair = AsyncMock(return_value=0)
+
+    settings = MagicMock()
+    settings.http_auth_token = ""
+    settings.mcp_session_timeout = 1800
+    settings.nio_mcp_repair_member_names = True
+    settings.embedding_vector_size = 1536
+
+    with (
+        patch("nio_mcp.server.VectorStore", return_value=fake_vs),
+        patch("nio_mcp.server.WebhookDispatcher", return_value=fake_wd),
+        patch("nio_mcp.server.create_llm_callback_client", return_value=None),
+        patch("nio_mcp.server.MatrixMCPClient", return_value=fake_mc),
+        patch("nio_mcp.server.EmbeddingClient", return_value=MagicMock()),
+        patch("nio_mcp.server.StreamableHTTPSessionManager", return_value=_FakeSessionManager()),
+        patch("nio_mcp.server.get_settings", return_value=settings),
+        patch("nio_mcp.server.run_repair", run_repair),
+    ):
+        lifespan_cm = server_module.lifespan(server_module.app)
+        await asyncio.wait_for(lifespan_cm.__aenter__(), timeout=0.2)
+        try:
+            await asyncio.wait_for(server_module.app.state.matrix_start_task, timeout=0.2)
+            async with AsyncClient(
+                transport=ASGITransport(app=server_module.app),
+                base_url="http://test",
+            ) as ac:
+                assert (await ac.get("/health")).status_code == 200
+        finally:
+            await asyncio.wait_for(lifespan_cm.__aexit__(None, None, None), timeout=0.2)
+
+    run_repair.assert_awaited_once_with(settings)
+    fake_mc.start.assert_not_awaited()

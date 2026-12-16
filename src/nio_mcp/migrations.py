@@ -46,6 +46,19 @@ async def apply_sender_name(
     return store.update_sender_name(room_id, sender, display_name)
 
 
+def _real_name_fixes(store: MessageStore) -> list[tuple[str, str, str]]:
+    return [
+        (room_id, sender, display_name)
+        for room_id, sender, display_name in store.get_sender_name_fixes()
+        if display_name and display_name != _localpart(sender)
+    ]
+
+
+def pending_sender_name_fixes(store: MessageStore) -> int:
+    """Count senders whose messages still lag a real member display name."""
+    return len(_real_name_fixes(store))
+
+
 async def reconcile_sender_names(
     store: MessageStore, vector_store: VectorStore
 ) -> int:
@@ -57,9 +70,7 @@ async def reconcile_sender_names(
     real, already-stored name is never downgraded.
     """
     fixed = 0
-    for room_id, sender, display_name in store.get_sender_name_fixes():
-        if not display_name or display_name == _localpart(sender):
-            continue
+    for room_id, sender, display_name in _real_name_fixes(store):
         try:
             if await apply_sender_name(store, vector_store, room_id, sender, display_name):
                 fixed += 1

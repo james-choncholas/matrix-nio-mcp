@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     # When set, session keys are imported into the Olm store on first run (idempotent).
     matrix_key_backup_file: str = ""
     matrix_key_backup_passphrase: str = ""
+    # Maintenance mode: repair stored member names once, never start Matrix sync.
+    nio_mcp_repair_member_names: bool = False
 
     # Qdrant
     qdrant_host: str = "localhost"

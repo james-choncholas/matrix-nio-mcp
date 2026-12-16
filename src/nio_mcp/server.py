@@ -16,6 +16,7 @@ from nio_mcp.config import get_settings
 from nio_mcp.embeddings import EmbeddingClient
 from nio_mcp.llm_callback import create_llm_callback_client
 from nio_mcp.matrix_client import MatrixMCPClient
+from nio_mcp.repair_member_names import run_repair
 from nio_mcp.vector_store import VectorStore
 from nio_mcp.webhook import WebhookDispatcher
 
@@ -358,10 +359,22 @@ async def lifespan(app: FastAPI):
             app.state.matrix_start_error = exc
             logger.exception("Matrix client startup failed")
 
+    async def _repair_member_names() -> None:
+        logger.warning("NIO_MCP_REPAIR_MEMBER_NAMES is set: repairing, Matrix sync stays off")
+        try:
+            code = await run_repair(settings)
+        except Exception:
+            logger.exception("Member name repair failed")
+            return
+        logger.warning("Member name repair finished with status %d", code)
+
     try:
         await vector_store.init_collection(vector_size=settings.embedding_vector_size)
         await webhook_dispatcher.start()
-        app.state.matrix_start_task = asyncio.create_task(_start_matrix_client())
+        start = (
+            _repair_member_names if settings.nio_mcp_repair_member_names else _start_matrix_client
+        )
+        app.state.matrix_start_task = asyncio.create_task(start())
 
         async with _session_manager.run():
             yield

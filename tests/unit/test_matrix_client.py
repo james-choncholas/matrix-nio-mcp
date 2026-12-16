@@ -1162,3 +1162,31 @@ async def test_on_room_member_null_display_name_clears_name_keeps_labels(client,
     ]
     assert client._store.get_recent_messages(10)[0].sender_name == "Alice"
     vector_store.update_sender_name.assert_not_awaited()
+
+
+async def test_on_room_member_omitted_display_name_keeps_labels_after_restore(client, vector_store):
+    # After restart nio's room holds the stored fallback as the member's name.
+    room = _trip_room()
+    room.add_member(GHOST, GHOST_LOCALPART, None)
+    client._store.upsert_member("!trip:example.org", GHOST, GHOST_LOCALPART)
+    _insert_ghost_message(client, "Alice")
+
+    await _deliver_member_event(
+        client, room, _make_member_event(GHOST, "join", avatar_url="mxc://example.org/a")
+    )
+
+    assert client._store.get_recent_messages(10)[0].sender_name == "Alice"
+    vector_store.update_sender_name.assert_not_awaited()
+
+
+async def test_on_room_member_omitted_display_name_keeps_stored_real_name(client):
+    # nio has no name for the member, but the store does.
+    client._store.upsert_member("!trip:example.org", GHOST, "Alice")
+
+    await _deliver_member_event(
+        client, _trip_room(), _make_member_event(GHOST, "join", avatar_url="mxc://example.org/a")
+    )
+
+    assert client._store.get_members("!trip:example.org") == [
+        {"mxid": GHOST, "display_name": "Alice"}
+    ]
