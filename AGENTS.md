@@ -244,10 +244,14 @@ Understanding this sequence is critical for any change to `matrix_client.py:star
        ↓ replays any live messages that were journaled to
          {MATRIX_STORE_PATH}/pending_index.json before a prior crash
 5. _retry_undecrypted()  (decrypt stored MegolmEvents whose keys have since arrived)
-6. _start_live_sync(loaded_sync_token)
+6. _start_live_sync(loaded_sync_token, full_state=True)
        ↓ registers guarded callbacks and starts
-         client.sync_forever(since=loaded_sync_token, ...) in a task
-       ↓ Matrix server delivers all events missed during downtime from that token forward
+         client.sync_forever(since=loaded_sync_token, full_state=True, ...) in a task
+       ↓ Matrix server delivers all events missed during downtime from that token forward.
+         nio requests full state on the first poll only (it resets full_state after it),
+         and applies it before the catch-up timeline, so restored rooms regain their
+         m.room.name, canonical alias, members and summary. _on_sync_response then
+         stores rooms and members from that response via _populate_rooms_from_sync().
          _seen_event_ids prevents double-insertion if any replayed events were already
          in the loaded buffer or pending-index journal
 ```

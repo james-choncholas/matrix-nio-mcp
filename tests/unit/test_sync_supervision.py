@@ -397,3 +397,13 @@ async def test_retry_is_noop_without_e2ee_support(tmp_path, nio_client):
     nio_client.decrypt_event = MagicMock()
     await c._retry_undecrypted()
     nio_client.decrypt_event.assert_not_called()
+
+
+async def test_full_state_live_sync_requests_full_state(tmp_path, nio_client):
+    c = _make(tmp_path, nio_client)
+
+    c._start_live_sync("s0", full_state=True)
+    await c._sync_task
+
+    nio_client.sync_forever.assert_awaited_once_with(since="s0", timeout=30000, full_state=True)
+    await c.stop()

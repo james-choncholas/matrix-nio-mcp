@@ -229,7 +229,7 @@ async def test_start_passes_initial_sync_next_batch_to_sync_forever(
     c._store.close()
 
     # Live sync starts at the initial sync's next_batch.
-    run_live_sync.assert_called_once_with(initial_sync.next_batch)
+    run_live_sync.assert_called_once_with(initial_sync.next_batch, False)
 
 
 @pytest.mark.parametrize("hangs", [True, False])
@@ -294,15 +294,16 @@ async def test_start_resumes_from_stored_token_on_restart(
     mock_nio_client.joined_rooms.assert_not_called()
     # sync_forever must be started from the stored token
     assert create_task.called
-    run_live_sync.assert_called_once_with("stored_t99")
+    run_live_sync.assert_called_once_with("stored_t99", True)
 
 
 async def test_start_restart_with_persisted_room_does_not_crash_and_send_message_works(
     mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path
 ):
-    """A title computed from the restored roster must not be restored as .name, which
-    represents an explicit m.room.name. The room only needs to be present in
-    client.rooms for send_message to work."""
+    """_restore_rooms_to_client must not set .name on MatrixRoom: that field represents
+    the actual m.room.name state event, and Matrix (via the next name/state sync) is
+    the source of truth for it — nio-mcp must never synthesize a value for it from the
+    DB. The room only needs to be present in client.rooms for send_message to work."""
     cfg = _make_config()
     cfg.matrix_store_path = str(tmp_path)
     mock_nio_client.loaded_sync_token = "stored_t99"
@@ -312,7 +313,6 @@ async def test_start_restart_with_persisted_room_does_not_crash_and_send_message
     c._store.set_meta("backfill_complete", "1")
     # Simulate a DM room whose display_name was derived from member names, not room.name.
     c._store.upsert_room("!dm:example.org", "Alice", encrypted=False)
-    c._store.upsert_member("!dm:example.org", "@alice:example.org", "Alice")
     c._store.close()
 
     with patch("nio_mcp.matrix_client.asyncio.create_task") as create_task:
@@ -321,7 +321,7 @@ async def test_start_restart_with_persisted_room_does_not_crash_and_send_message
 
     restored = mock_nio_client.rooms.get("!dm:example.org")
     assert restored is not None, "room must be in client.rooms after restart"
-    assert restored.name is None, "a computed title must not be restored as the room name"
+    assert restored.name is None, "name must stay unset; Matrix is source of truth for it"
 
     # send_message must reach room_send without error
     resp = MagicMock(spec=nio.RoomSendResponse)
@@ -986,7 +986,7 @@ async def test_start_does_not_clear_backfill_sentinel_for_same_key(
     # Fast restart path: no sync, no backfill.
     mock_nio_client.sync.assert_not_called()
     mock_nio_client.joined_rooms.assert_not_called()
-    run_live_sync.assert_called_once_with("stored_t99")
+    run_live_sync.assert_called_once_with("stored_t99", True)
 
 
 # --- ignored rooms ---
@@ -1109,62 +1109,78 @@ async def _restart_with_room(c, mock_nio_client, room_id, title, members):
     return mock_nio_client.rooms[room_id]
 
 
-async def _deliver_member_join(c, room, mxid, name):
-    """Apply the event to the room first, as nio does before running callbacks."""
-    event = _make_member_event(mxid, "join", name)
-    room.handle_membership(event)
-    await c._on_room_member(room, event)
+def _full_state_response(room, name):
+    """Apply a full-state sync's m.room.name to the room, as nio does, and return
+    the matching response."""
+    room.handle_event(nio.RoomNameEvent.from_dict({
+        "type": "m.room.name",
+        "event_id": "$name:example.org",
+        "sender": "@gary:example.org",
+        "origin_server_ts": 1785351709449,
+        "state_key": "",
+        "content": {"name": name},
+    }))
+    response = MagicMock(spec=nio.SyncResponse)
+    response.rooms = MagicMock()
+    response.rooms.join = {room.room_id: MagicMock()}
+    return response
 
 
 async def test_member_join_after_restart_keeps_explicit_room_name(
     mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path
 ):
+    """Restart, then a member joins a named room in the catch-up sync. nio only learns
+    the room's name if that sync returns full state."""
     cfg = _make_config()
     cfg.matrix_store_path = str(tmp_path)
     c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
-    room = await _restart_with_room(
-        c, mock_nio_client, "!fam:example.org", "ChonchFam",
-        [("@gary:example.org", "Gary"), ("@lizzy:example.org", "Lizzy")],
-    )
+    mock_nio_client.loaded_sync_token = "stored_t99"
+    c._store.open()
+    c._store.set_meta("backfill_complete", "1")
+    c._store.upsert_room("!fam:example.org", "ChonchFam", encrypted=False)
+    c._store.upsert_member("!fam:example.org", "@gary:example.org", "Gary")
+    c._store.upsert_member("!fam:example.org", "@lizzy:example.org", "Lizzy")
+    c._store.close()
 
-    await _deliver_member_join(c, room, "@patti:example.org", "Patti")
+    async def sync_forever(since, timeout, full_state=None):
+        room = mock_nio_client.rooms["!fam:example.org"]
+        response = (
+            _full_state_response(room, "ChonchFam") if full_state
+            else MagicMock(spec=nio.SyncResponse, rooms=MagicMock(join={}))
+        )
+        join = _make_member_event("@patti:example.org", "join", "Patti")
+        room.handle_membership(join)
+        await c._on_room_member(room, join)
+        await c._on_sync_response(response)
+
+    mock_nio_client.sync_forever = AsyncMock(side_effect=sync_forever)
+    await c.start()
+    await c._sync_task
 
     assert c._store.get_room_display_name("!fam:example.org") == "ChonchFam"
-    assert room.display_name == "ChonchFam"
     c._store.close()
 
 
-async def test_member_join_after_restart_updates_computed_room_name(
+async def test_first_full_state_response_reconciles_stored_titles_once(
     mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path
 ):
     cfg = _make_config()
     cfg.matrix_store_path = str(tmp_path)
     c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
     room = await _restart_with_room(
-        c, mock_nio_client, "!group:example.org", "Gary and Lizzy",
+        c, mock_nio_client, "!fam:example.org", "Gary and Lizzy",
         [("@gary:example.org", "Gary"), ("@lizzy:example.org", "Lizzy")],
     )
 
-    await _deliver_member_join(c, room, "@patti:example.org", "Patti")
+    await c._on_sync_response(_full_state_response(room, "ChonchFam"))
+    assert c._store.get_room_display_name("!fam:example.org") == "ChonchFam"
 
-    assert room.name is None
-    assert c._store.get_room_display_name("!group:example.org") == "Gary, Lizzy and Patti"
-    c._store.close()
-
-
-async def test_restart_does_not_restore_stale_fallback_title(
-    mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path
-):
-    cfg = _make_config()
-    cfg.matrix_store_path = str(tmp_path)
-    c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
-    room = await _restart_with_room(
-        c, mock_nio_client, "!dm:example.org", "imessage_15550001111",
-        [("@imessage_15550001111:example.org", "Lizzy (iMessage)")],
-    )
-
-    assert room.name is None
-    assert room.display_name == "Lizzy (iMessage)"
+    room.name = "Renamed elsewhere"
+    response = MagicMock(spec=nio.SyncResponse)
+    response.rooms = MagicMock()
+    response.rooms.join = {room.room_id: MagicMock()}
+    await c._on_sync_response(response)
+    assert c._store.get_room_display_name("!fam:example.org") == "ChonchFam"
     c._store.close()
 
 
@@ -1382,5 +1398,5 @@ async def test_restart_resumes_live_sync_when_member_name_repair_times_out(clien
     ):
         await asyncio.wait_for(client.start(), timeout=1)
 
-    start_live_sync.assert_called_once_with("stored_t99")
+    start_live_sync.assert_called_once_with("stored_t99", full_state=True)
     assert client._store.get_meta("member_names_repaired") is None

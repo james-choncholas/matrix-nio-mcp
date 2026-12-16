@@ -69,6 +69,7 @@ class MatrixMCPClient:
         # False until the first live /sync response arrives. That first request is
         # the catch-up after downtime and nio sends it with no HTTP timeout.
         self._live_sync_responded = False
+        self._populate_rooms_on_response = False
         self._store = MessageStore(
             os.path.join(config.matrix_store_path, "nio_mcp.db")
         )
@@ -114,7 +115,7 @@ class MatrixMCPClient:
             await self._reconcile_sender_names()
             await self._retry_undecrypted()
             logger.info("Resuming Matrix live sync")
-            self._start_live_sync(stored_token)
+            self._start_live_sync(stored_token, full_state=True)
         else:
             # Fresh start (or retry after interrupted backfill or first key import):
             # anchor position, backfill history, then begin live sync.  The sentinel
@@ -463,13 +464,10 @@ class MatrixMCPClient:
         We fix this by restoring the member roster we already persisted in the
         `members` table into `.users` via `add_member`, so nio's own heuristic has
         the data it needs to compute the correct group-style name immediately,
-        the same way it would from a full-state sync.
-
-        The incremental sync also omits `m.room.name` and the canonical alias. A
-        stored title that the restored roster does not reproduce therefore came
-        from one of them, and is restored as `.name` so later member events do
-        not replace it with a computed title. "Empty Room" and titles containing a
-        member's localpart fallback are stale computed titles and are not restored.
+        the same way it would from a full-state sync. We deliberately do NOT set
+        `.name` here — that field represents the actual `m.room.name` state event,
+        and Matrix (via the next name/state sync) remains the source of truth for
+        it, not a value we synthesize from the DB.
         """
         for room_data in self._store.get_all_rooms():
             room_id = room_data["room_id"]
@@ -479,38 +477,34 @@ class MatrixMCPClient:
                     own_user_id=self._config.matrix_user_id,
                     encrypted=bool(room_data["encrypted"]),
                 )
-                members = self._store.get_members(room_id)
-                for member in members:
+                for member in self._store.get_members(room_id):
                     matrix_room.add_member(
                         member["mxid"], member["display_name"], None,
                     )
-                title = room_data["display_name"]
-                fallbacks = {
-                    self._sender_display_name(m["mxid"]) for m in members
-                } - {m["display_name"] for m in members}
-                if (
-                    title not in ("", "Empty Room", room_id, matrix_room.display_name)
-                    and not any(fallback in title for fallback in fallbacks)
-                ):
-                    matrix_room.name = title
                 self._client.rooms[room_id] = matrix_room
 
     # -------------------------------------------------------------------------
     # Internal — live sync supervision
     # -------------------------------------------------------------------------
 
-    def _start_live_sync(self, since: str) -> None:
+    def _start_live_sync(self, since: str, full_state: bool = False) -> None:
+        """Start live sync. On restart, `full_state` makes nio's first poll return
+        the full room state, since rooms restored from the DB lack names, aliases
+        and summaries. nio requests full state on the first poll only."""
         self._live_sync_responded = False
+        self._populate_rooms_on_response = full_state
         self._register_callbacks()
         self._mark_sync_activity()
-        self._sync_task = asyncio.create_task(self._run_live_sync(since))
+        self._sync_task = asyncio.create_task(self._run_live_sync(since, full_state))
 
-    async def _run_live_sync(self, since: str) -> None:
+    async def _run_live_sync(self, since: str, full_state: bool = False) -> None:
         # nio can leave internal request tasks running when sync_forever raises.
         # A failed or stalled loop is recovered by the process liveness probe.
         try:
             await self._client.sync_forever(
-                since=since, timeout=self._config.matrix_sync_timeout_ms
+                since=since,
+                timeout=self._config.matrix_sync_timeout_ms,
+                **({"full_state": True} if full_state else {}),
             )
         except Exception:
             logger.exception("Matrix sync loop crashed")
@@ -551,9 +545,15 @@ class MatrixMCPClient:
     def _mark_sync_activity(self) -> None:
         self._last_sync_activity = time.monotonic()
 
-    async def _on_sync_response(self, _response: SyncResponse) -> None:
+    async def _on_sync_response(self, response: SyncResponse) -> None:
         self._live_sync_responded = True
         self._mark_sync_activity()
+        if self._populate_rooms_on_response:
+            self._populate_rooms_on_response = False
+            try:
+                await self._populate_rooms_from_sync(response)
+            except Exception:
+                logger.exception("Failed to store rooms from the full-state sync")
         self._store.prune_undecrypted(int(time.time() * 1000))
         logger.debug("Matrix sync completed")
 
