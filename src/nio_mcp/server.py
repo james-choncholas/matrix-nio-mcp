@@ -228,6 +228,7 @@ async def call_tool(
             finally:
                 await vector_store.close()
 
+            results = matrix_client.with_current_room_names(results)
             return _json_response([r.to_dict() for r in results])
 
         if name == "send_message":

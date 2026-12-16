@@ -37,6 +37,7 @@ def mock_matrix_client():
         return_value={"event": RECORD.to_dict(), "before": [], "after": []}
     )
     client.get_room_info = MagicMock(return_value=ROOM_INFO)
+    client.with_current_room_names = MagicMock(side_effect=lambda results: results)
     client.resolve_search_scope = MagicMock(
         side_effect=lambda room, room_id, sender: (
             [room_id] if room_id else None, [sender] if sender else None
@@ -392,3 +393,16 @@ async def test_sse_endpoint_raises_runtime_error_when_dispatcher_not_initialized
             await server_module.sse_endpoint()
     finally:
         server_module.app.state.webhook_dispatcher = original
+
+
+async def test_search_messages_returns_current_room_names(
+    mock_embedding_and_store, mock_matrix_client
+):
+    def rename(results):
+        for result in results:
+            result.room_name = "Lizzy (iMessage) and iMessage bridge bot"
+        return results
+
+    mock_matrix_client.with_current_room_names.side_effect = rename
+    data = await _call("search_messages", {"query": "dinner"})
+    assert data[0]["room_name"] == "Lizzy (iMessage) and iMessage bridge bot"

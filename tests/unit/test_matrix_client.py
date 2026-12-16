@@ -657,6 +657,34 @@ async def test_get_recent_messages_filters_by_room(client):
     assert len(results) == 1
 
 
+async def test_get_recent_messages_uses_current_room_name(client):
+    client._store.upsert_room("!r:x", "Lizzy (iMessage) and Bot", encrypted=False)
+    client._store.insert_message(
+        MessageRecord("$1:x", "!r:x", "Bot and imessage_1", "@a:x", "A", "hi", 1), indexed=True
+    )
+    client._store.insert_message(
+        MessageRecord("$2:x", "!unknown:x", "Old Title", "@a:x", "A", "hey", 2), indexed=True
+    )
+
+    names = {r.room_id: r.room_name for r in await client.get_recent_messages(k=10)}
+
+    assert names == {"!r:x": "Lizzy (iMessage) and Bot", "!unknown:x": "Old Title"}
+
+
+def test_with_current_room_names_replaces_index_time_names(client):
+    from nio_mcp.models import SearchResult
+
+    client._store.upsert_room("!r:x", "ChonchFam", encrypted=False)
+    results = [
+        SearchResult("$1:x", "!r:x", "@a:x", "A", "hi", 1, 0.5, room_name="Bot and imessage_1"),
+        SearchResult("$2:x", "!gone:x", "@a:x", "A", "hey", 2, 0.4, room_name="Old Title"),
+    ]
+
+    client.with_current_room_names(results)
+
+    assert [r.room_name for r in results] == ["ChonchFam", "Old Title"]
+
+
 # --- get_room_info ---
 
 def test_get_room_info_returns_name_and_members(client, mock_nio_client):

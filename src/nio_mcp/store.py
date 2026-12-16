@@ -132,6 +132,16 @@ class MessageStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_room_names(self, room_ids: set[str]) -> dict[str, str]:
+        if not room_ids:
+            return {}
+        rows = self._conn.execute(
+            f"""SELECT room_id, display_name FROM rooms
+                WHERE room_id IN ({', '.join('?' * len(room_ids))}) AND display_name != ''""",
+            tuple(room_ids),
+        ).fetchall()
+        return {row["room_id"]: row["display_name"] for row in rows}
+
     def get_room_info(self, room_id: str) -> Optional[dict]:
         row = self._conn.execute(
             "SELECT display_name FROM rooms WHERE room_id = ?", (room_id,)
@@ -383,8 +393,10 @@ class MessageStore:
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         params.append(k)
         rows = self._conn.execute(
-            f"""SELECT event_id, room_id, room_name, sender, sender_name, body, timestamp
-                FROM messages {where}
+            f"""SELECT event_id, room_id,
+                       COALESCE(NULLIF(rooms.display_name, ''), room_name) AS room_name,
+                       sender, sender_name, body, timestamp
+                FROM messages LEFT JOIN rooms USING (room_id) {where}
                 ORDER BY timestamp DESC LIMIT ?""",
             params,
         ).fetchall()

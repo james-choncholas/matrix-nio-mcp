@@ -352,7 +352,7 @@ Collection name: `QDRANT_COLLECTION` (default `matrix_messages`).
 
 Payload stored per point includes `event_id`, `room_id`, `room_name`, `sender` (Matrix ID), `sender_name` (display name), `body`, and `timestamp`.
 
-The text passed to the embedding model is `body` only. Search resolves room and sender names against SQLite metadata to lists of Matrix IDs, then filters Qdrant with `MatchAny` on `room_id` / `sender`. Old records lacking `room_name` or `sender_name` fall back to their IDs when read back.
+The text passed to the embedding model is `body` only. Search resolves room and sender names against SQLite metadata to lists of Matrix IDs, then filters Qdrant with `MatchAny` on `room_id` / `sender`. Old records lacking `room_name` or `sender_name` fall back to their IDs when read back. Stored `room_name` values are index-time snapshots. `search_messages` (`MatrixMCPClient.with_current_room_names`) and `get_recent_messages` return the current `rooms.display_name`, and fall back to the stored value for rooms without a `rooms` row.
 
 `init_collection()` is idempotent — checks existing collections before creating. Called once at startup before `matrix_client.start()`.
 

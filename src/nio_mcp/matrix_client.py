@@ -29,7 +29,7 @@ import nio
 from nio_mcp.config import Settings
 from nio_mcp.embeddings import EmbeddingClient
 from nio_mcp.migrations import apply_sender_name, reconcile_sender_names
-from nio_mcp.models import MessageRecord
+from nio_mcp.models import MessageRecord, SearchResult
 from nio_mcp.search_names import resolve_names
 from nio_mcp.store import MessageStore
 from nio_mcp.vector_store import VectorStore
@@ -298,6 +298,13 @@ class MatrixMCPClient:
         if isinstance(response, nio.ErrorResponse):
             return []
         return list(response.chunk)[:limit]
+
+    def with_current_room_names(self, results: list[SearchResult]) -> list[SearchResult]:
+        """Replace index-time room names with the stored current room names."""
+        names = self._store.get_room_names({r.room_id for r in results})
+        for result in results:
+            result.room_name = names.get(result.room_id, result.room_name)
+        return results
 
     def get_room_info(self, room_id: str) -> dict:
         if self._client is None:
