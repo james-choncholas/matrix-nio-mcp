@@ -169,6 +169,13 @@ class MessageStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_rooms_with_fallback_member_names(self) -> list[str]:
+        rows = self._conn.execute(
+            """SELECT DISTINCT room_id FROM members
+               WHERE display_name = substr(mxid, 2, instr(mxid, ':') - 2)"""
+        ).fetchall()
+        return [row["room_id"] for row in rows]
+
     def get_search_room_names(self) -> list[tuple[str, str]]:
         rows = self._conn.execute(
             """SELECT room_id, room_name FROM messages

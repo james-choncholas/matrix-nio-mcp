@@ -358,10 +358,11 @@ The text passed to the embedding model is `body` only. Search resolves room and 
 
 ### Sender-name reconciliation
 
-`sender_name` is captured at index time from the current member roster, falling back to the MXID localpart when the display name isn't known yet (common for bridge ghost users whose profile propagates asynchronously). Two mechanisms keep that value fresh. Both live in `migrations.py` and update `sender_name` without re-embedding:
+`sender_name` is captured at index time from the current member roster, falling back to the MXID localpart when the display name isn't known yet (common for bridge ghost users whose profile propagates asynchronously). Three mechanisms keep that value fresh. The first two live in `migrations.py` and update `sender_name` without re-embedding:
 
 - **Startup reconciliation** — `reconcile_sender_names(store, vector_store)` runs on every `matrix_client.start()` (both the restart and fresh/retry branches, after `_retry_pending_index()`). It joins the `messages` table against the `members` roster and rewrites any message whose stored `sender_name` lags the known member name, in SQLite (`update_sender_name`) and Qdrant (`VectorStore.update_sender_name`, a filter-scoped `set_payload`). It is idempotent — a clean pass issues no writes — and skips fallback (localpart) member names so a real, already-stored name is never downgraded. Also exposed as a standalone one-off: `python scripts/reconcile_sender_names.py`.
-- **Live self-heal** — `_on_room_member` calls `apply_sender_name` whenever a member event carries a real display name, backfilling any earlier messages from that sender that were indexed with the fallback. It gates the Qdrant write on the SQLite rowcount (the two stores stay in lockstep), and only fires when the event actually carries a name, so a nameless membership event never overwrites a stored real name.
+- **Live self-heal** — `_on_room_member` calls `apply_sender_name` whenever a member event carries a real display name, backfilling any earlier messages from that sender that were indexed with the fallback. It gates the Qdrant write on the SQLite rowcount (the two stores stay in lockstep), and only fires when the event actually carries a name, so a nameless membership event never overwrites a stored real name. nio's `RoomMemberEvent` has no `display_name` attribute; read `event.content["displayname"]`.
+- **Member name repair** — on the first restart with this code, `_repair_member_names()` re-reads `joined_members` for every room with a localpart-shaped stored member name, before `_restore_rooms_to_client()` loads names into nio. The `member_names_repaired` meta key keeps it to one successful run.
 
 ### `VectorStore` search vs scroll
 
