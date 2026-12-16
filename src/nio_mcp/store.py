@@ -148,12 +148,15 @@ class MessageStore:
     # Members
     # ------------------------------------------------------------------
 
-    def upsert_member(self, room_id: str, mxid: str, display_name: str) -> None:
+    def upsert_member(
+        self, room_id: str, mxid: str, display_name: str, *, preserve_existing: bool = False
+    ) -> None:
         self._conn.execute(
             """INSERT INTO members (room_id, mxid, display_name)
                VALUES (?, ?, ?)
-               ON CONFLICT(room_id, mxid) DO UPDATE SET display_name = excluded.display_name""",
-            (room_id, mxid, display_name),
+               ON CONFLICT(room_id, mxid) DO UPDATE SET display_name = excluded.display_name
+               WHERE NOT ?""",
+            (room_id, mxid, display_name, preserve_existing),
         )
         self._conn.commit()
 

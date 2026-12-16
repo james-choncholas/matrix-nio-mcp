@@ -1121,10 +1121,21 @@ async def test_on_room_member_heals_earlier_fallback_messages(client, vector_sto
     )
 
 
-async def test_on_room_member_without_display_name_does_not_downgrade(client, vector_store):
+@pytest.mark.parametrize(
+    ("profile", "expected_name"),
+    [
+        ({}, "Alice"),
+        ({"displayname": None}, "signal_abcd-1234"),
+        ({"displayname": "signal_abcd-1234"}, "signal_abcd-1234"),
+    ],
+)
+async def test_on_room_member_preserves_history_without_real_name(
+    client, vector_store, profile, expected_name
+):
     room = _make_room(room_id="!trip:example.org", display_name="Trip")
     ghost = "@signal_abcd-1234:example.org"
 
+    client._store.upsert_member(room.room_id, ghost, "Alice")
     client._store.insert_message(
         MessageRecord(
             event_id="$m:example.org",
@@ -1137,72 +1148,138 @@ async def test_on_room_member_without_display_name_does_not_downgrade(client, ve
         )
     )
 
-    # Join event carrying no display name must not overwrite the stored real name.
-    await client._on_room_member(room, _make_member_event(ghost, "join", None))
+    event = _make_member_event(ghost, "join")
+    event.content.update(profile)
+    await client._on_room_member(room, event)
 
+    assert client._store.get_members(room.room_id) == [
+        {"mxid": ghost, "display_name": expected_name}
+    ]
     assert client._store.get_recent_messages(10)[0].sender_name == "Alice"
     vector_store.update_sender_name.assert_not_awaited()
 
 
 # --- one-time member name repair ---
 
+@pytest.mark.parametrize(
+    "name_state",
+    [None, ("m.room.name", "name"), ("m.room.canonical_alias", "alias")],
+)
 async def test_restart_repairs_fallback_member_names(
-    mock_makedirs, mock_nio_client, vector_store, embedding_client, webhook_dispatcher, tmp_path
+    client, mock_nio_client, vector_store, name_state
 ):
-    cfg = _make_config()
-    cfg.matrix_store_path = str(tmp_path)
+    room_id = "!dm:example.org"
+    fallback = "imessage_15550001111"
+    name = "Lizzy (iMessage)"
     mock_nio_client.loaded_sync_token = "stored_t99"
     ghost = "@imessage_15550001111:example.org"
+    mock_nio_client.joined_rooms.return_value = nio.JoinedRoomsResponse([room_id])
     mock_nio_client.joined_members.return_value = nio.JoinedMembersResponse(
-        members=[nio.RoomMember(ghost, "Lizzy (iMessage)", None)], room_id="!dm:example.org"
+        members=[nio.RoomMember(ghost, name, None)], room_id=room_id
     )
+    old_title = fallback
+    events = []
+    if name_state:
+        event_type, field = name_state
+        if field == "alias":
+            old_title = "#lizzy:example.org"
+        events.append({"type": event_type, "content": {field: old_title}})
+    mock_nio_client.room_get_state.return_value = nio.RoomGetStateResponse(events, room_id)
 
-    c = MatrixMCPClient(cfg, vector_store, embedding_client, webhook_dispatcher)
-    c._store.open()
-    c._store.set_meta("backfill_complete", "1")
-    c._store.upsert_room("!dm:example.org", "!dm:example.org", encrypted=False)
-    c._store.upsert_member("!dm:example.org", ghost, "imessage_15550001111")
-    c._store.insert_message(
+    client._store.set_meta("backfill_complete", "1")
+    client._store.upsert_room(room_id, old_title, encrypted=False)
+    client._store.upsert_member(room_id, ghost, fallback)
+    client._store.insert_message(
         MessageRecord(
             event_id="$m:example.org",
-            room_id="!dm:example.org",
-            room_name="!dm:example.org",
+            room_id=room_id,
+            room_name=old_title,
             sender=ghost,
-            sender_name="imessage_15550001111",
+            sender_name=fallback,
             body="hi",
             timestamp=1785351709449,
         )
     )
-    c._store.close()
+    client._store.close()
 
-    with patch("nio_mcp.matrix_client.asyncio.create_task") as create_task:
-        create_task.side_effect = lambda coro: (coro.close(), MagicMock())[1]
-        await c.start()
+    with patch.object(client, "_start_live_sync"):
+        await client.start()
 
-    mock_nio_client.joined_members.assert_awaited_once_with("!dm:example.org")
-    assert mock_nio_client.rooms["!dm:example.org"].users[ghost].display_name == "Lizzy (iMessage)"
-    assert c._store.get_recent_messages(10)[0].sender_name == "Lizzy (iMessage)"
-    vector_store.update_sender_name.assert_awaited_once_with(
-        "!dm:example.org", ghost, "Lizzy (iMessage)"
-    )
-    assert c._store.get_meta("member_names_repaired") == "1"
-
-    c._store.close()
+    mock_nio_client.joined_members.assert_awaited_once_with(room_id)
+    assert mock_nio_client.rooms[room_id].users[ghost].display_name == name
+    assert client._store.get_recent_messages(10)[0].sender_name == name
+    vector_store.update_sender_name.assert_awaited_once_with(room_id, ghost, name)
+    assert client._store.get_meta("member_names_repaired") == "1"
+    assert client.get_room_info(room_id)["name"] == (old_title if name_state else name)
+    if name_state is None:
+        assert client.resolve_search_scope("Lizzy", None, None) == ([room_id], None)
 
 
 async def test_member_name_repair_runs_once(client, mock_nio_client):
-    client._store.upsert_member("!dm:example.org", "@bob:example.org", "bob")
+    room_id = "!group:example.org"
+    client._store.upsert_member(room_id, "@bob:example.org", "bob")
+    client._store.upsert_member(room_id, "@alice:example.org", "Alice")
+    client._store.upsert_member(room_id, "@carol:example.org", "carol")
+    mock_nio_client.joined_rooms.return_value = nio.JoinedRoomsResponse([room_id])
+    mock_nio_client.joined_members.return_value = nio.JoinedMembersResponse(
+        [
+            nio.RoomMember("@bob:example.org", "Bob", None),
+            nio.RoomMember("@alice:example.org", "alice", None),
+            nio.RoomMember("@carol:example.org", "carol", None),
+        ],
+        room_id,
+    )
 
     await client._repair_member_names()
     await client._repair_member_names()
 
-    mock_nio_client.joined_members.assert_awaited_once_with("!dm:example.org")
+    mock_nio_client.joined_members.assert_awaited_once_with(room_id)
+    assert {m["mxid"]: m["display_name"] for m in client._store.get_members(room_id)} == {
+        "@alice:example.org": "Alice",
+        "@bob:example.org": "Bob",
+        "@carol:example.org": "carol",
+    }
 
 
 async def test_member_name_repair_retries_after_failure(client, mock_nio_client):
-    client._store.upsert_member("!dm:example.org", "@bob:example.org", "bob")
-    mock_nio_client.joined_members.side_effect = OSError("homeserver unreachable")
+    joined = "!joined:example.org"
+    left = "!left:example.org"
+    client._store.upsert_member(joined, "@bob:example.org", "bob")
+    client._store.upsert_member(left, "@bob:example.org", "bob")
+    mock_nio_client.joined_rooms.return_value = nio.JoinedRoomsResponse([joined])
+    mock_nio_client.joined_members.side_effect = [
+        nio.ErrorResponse("Bad gateway"),
+        nio.JoinedMembersResponse([], joined),
+    ]
 
     await client._repair_member_names()
 
+    assert client._store.get_meta("member_names_repaired") is None
+    mock_nio_client.joined_members.assert_awaited_once_with(joined)
+
+    await client._repair_member_names()
+
+    assert client._store.get_meta("member_names_repaired") == "1"
+    assert mock_nio_client.joined_members.await_count == 2
+
+
+async def test_restart_resumes_live_sync_when_member_name_repair_times_out(client, mock_nio_client):
+    room_id = "!dm:example.org"
+    client._store.set_meta("backfill_complete", "1")
+    client._store.upsert_member(room_id, "@bob:example.org", "bob")
+    client._store.close()
+    mock_nio_client.loaded_sync_token = "stored_t99"
+    mock_nio_client.joined_rooms.return_value = nio.JoinedRoomsResponse([room_id])
+
+    async def hang(room_id):
+        await asyncio.Event().wait()
+
+    mock_nio_client.joined_members.side_effect = hang
+    with (
+        patch("nio_mcp.matrix_client._MEMBER_NAME_REPAIR_TIMEOUT_SECONDS", 0.01),
+        patch.object(client, "_start_live_sync") as start_live_sync,
+    ):
+        await asyncio.wait_for(client.start(), timeout=1)
+
+    start_live_sync.assert_called_once_with("stored_t99")
     assert client._store.get_meta("member_names_repaired") is None

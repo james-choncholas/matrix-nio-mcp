@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 _META_BACKFILL_COMPLETE = "backfill_complete"
 _META_MEMBER_NAMES_REPAIRED = "member_names_repaired"
 _META_KEY_BACKUP = "key_backup_imported"
+_MEMBER_NAME_REPAIR_TIMEOUT_SECONDS = 30 * 60
 
 @dataclass(frozen=True)
 class SyncHealth:
@@ -374,19 +375,71 @@ class MatrixMCPClient:
             return
         try:
             room_ids = self._store.get_rooms_with_fallback_member_names()
-            logger.info("Repairing member display names in %d room(s)", len(room_ids))
-            for room_id in room_ids:
-                response = await self._client.joined_members(room_id)
-                if isinstance(response, nio.ErrorResponse):
-                    logger.warning("Skipping member name repair for %s: %s", room_id, response)
-                    continue
-                for member in response.members:
-                    if member.display_name:
-                        self._store.upsert_member(room_id, member.user_id, member.display_name)
+            complete = True
+            if room_ids:
+                async with asyncio.timeout(_MEMBER_NAME_REPAIR_TIMEOUT_SECONDS):
+                    joined = await self._client.joined_rooms()
+                    if isinstance(joined, nio.ErrorResponse):
+                        logger.warning(
+                            "Could not list joined rooms for member name repair: %s", joined
+                        )
+                        return
+                    joined_ids = set(joined.rooms)
+                    for room_id in room_ids:
+                        if room_id not in joined_ids:
+                            continue
+                        if not await self._repair_room_member_names(room_id):
+                            complete = False
+        except TimeoutError:
+            logger.warning("Member name repair timed out; will retry on next start")
+            return
         except Exception:
             logger.exception("Member name repair failed; will retry on next start")
             return
-        self._store.set_meta(_META_MEMBER_NAMES_REPAIRED, "1")
+        if complete:
+            self._store.set_meta(_META_MEMBER_NAMES_REPAIRED, "1")
+
+    async def _repair_room_member_names(self, room_id: str) -> bool:
+        response = await self._client.joined_members(room_id)
+        if isinstance(response, nio.ErrorResponse):
+            logger.warning("Could not repair member names for %s: %s", room_id, response)
+            return False
+
+        stored = {
+            member["mxid"]: member["display_name"]
+            for member in self._store.get_members(room_id)
+        }
+        repairs = {}
+        for member in response.members:
+            mxid = member.user_id
+            fallback = self._sender_display_name(mxid)
+            if (
+                stored.get(mxid) == fallback
+                and member.display_name
+                and member.display_name != fallback
+            ):
+                repairs[mxid] = member.display_name
+
+        peers = {member.user_id for member in response.members} - {self._config.matrix_user_id}
+        if len(peers) == 1:
+            peer = next(iter(peers))
+            old_title = self._store.get_room_display_name(room_id)
+            if peer in repairs and old_title in (room_id, peer, stored[peer]):
+                # A fallback-looking title can also be an explicit room name.
+                state = await self._client.room_get_state(room_id)
+                if isinstance(state, nio.ErrorResponse):
+                    logger.warning("Could not verify the title of %s: %s", room_id, state)
+                    return False
+                if not any(
+                    (event["type"] == "m.room.name" and event["content"].get("name"))
+                    or (event["type"] == "m.room.canonical_alias" and event["content"].get("alias"))
+                    for event in state.events
+                ):
+                    self._store.update_room_name(room_id, repairs[peer])
+
+        for mxid, display_name in repairs.items():
+            self._store.upsert_member(room_id, mxid, display_name)
+        return True
 
     def _restore_rooms_to_client(self) -> None:
         """Pre-populate nio's room dict from the DB so send_message works immediately
@@ -610,14 +663,17 @@ class MatrixMCPClient:
         membership = event.membership
         if membership == "join":
             raw_name = event.content.get("displayname")
-            display_name = raw_name or self._sender_display_name(mxid)
+            fallback = self._sender_display_name(mxid)
             # Ensure the room row exists (it may not if we just joined a new room)
             self._store.upsert_room(room.room_id, room.display_name or room.room_id, room.encrypted)
-            self._store.upsert_member(room.room_id, mxid, display_name)
-            # Self-heal: a real name arriving now backfills any earlier messages that
-            # were indexed with the localpart fallback. Guard on raw_name so a missing
-            # name never downgrades an already-stored real display name.
-            if raw_name:
+            self._store.upsert_member(
+                room.room_id,
+                mxid,
+                raw_name or fallback,
+                preserve_existing="displayname" not in event.content,
+            )
+            # Only a real name should relabel previously indexed messages.
+            if raw_name and raw_name != fallback:
                 await self._heal_sender_name(room.room_id, mxid, raw_name)
         elif membership in ("leave", "ban"):
             self._store.remove_member(room.room_id, mxid)
