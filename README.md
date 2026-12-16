@@ -73,7 +73,6 @@ All configuration is via environment variables. Copy `.env.example` to `.env` an
 | `ALLOW_SEND_MESSAGE` | no | `false` | Set to `true` to enable the `send_message` tool |
 | `SEND_MESSAGE_ALLOWED_ROOMS` | no | — | Comma-separated room IDs that `send_message` may post to; other rooms are rejected. Leave empty to allow any joined room. Has no effect unless `ALLOW_SEND_MESSAGE=true` |
 | `IGNORED_ROOMS` | no | — | Comma-separated list of Matrix room IDs to exclude from indexing, backfill, and live sync (e.g. `!abc:example.org,!def:example.org`); leave empty to include all rooms |
-| `NIO_MCP_REPAIR_MEMBER_NAMES` | no | `false` | Maintenance mode: repair stored member names that hold the MXID localpart fallback, then stay up without starting Matrix sync. Unset it to resume normal operation |
 
 > **Changing `EMBEDDING_MODEL` or `EMBEDDING_VECTOR_SIZE`** requires wiping the Qdrant collection and re-syncing from scratch. The collection is created at startup with the configured vector size; vectors already stored at a different dimension will cause Qdrant errors that cannot be recovered without dropping the collection. To reset: stop the server, delete the Qdrant collection (or point `QDRANT_COLLECTION` at a new name), delete `MATRIX_STORE_PATH/backfill_complete`, then restart.
 

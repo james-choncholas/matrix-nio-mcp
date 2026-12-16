@@ -149,13 +149,6 @@ class MessageStore:
     # Members
     # ------------------------------------------------------------------
 
-    def insert_member_if_missing(self, room_id: str, mxid: str, display_name: str) -> None:
-        self._conn.execute(
-            "INSERT OR IGNORE INTO members (room_id, mxid, display_name) VALUES (?, ?, ?)",
-            (room_id, mxid, display_name),
-        )
-        self._conn.commit()
-
     def upsert_member(self, room_id: str, mxid: str, display_name: str) -> None:
         self._conn.execute(
             """INSERT INTO members (room_id, mxid, display_name)
