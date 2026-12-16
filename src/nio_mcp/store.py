@@ -6,7 +6,6 @@ from nio_mcp.models import MessageRecord
 
 logger = logging.getLogger(__name__)
 
-_FALLBACK_MEMBER_NAME = "display_name = substr(mxid, 2, instr(mxid, ':') - 2)"
 _UNDECRYPTED_MAX_EVENTS = 10_000
 _UNDECRYPTED_RETENTION_MS = 7 * 24 * 3600 * 1000
 
@@ -172,20 +171,10 @@ class MessageStore:
 
     def get_rooms_with_fallback_member_names(self) -> list[str]:
         rows = self._conn.execute(
-            f"SELECT DISTINCT room_id FROM members WHERE {_FALLBACK_MEMBER_NAME}"
+            """SELECT DISTINCT room_id FROM members
+               WHERE display_name = substr(mxid, 2, instr(mxid, ':') - 2)"""
         ).fetchall()
         return [row["room_id"] for row in rows]
-
-    def replace_fallback_member_name(self, room_id: str, mxid: str, display_name: str) -> bool:
-        """Set a member's name only while the stored name is the localpart fallback."""
-        cur = self._conn.execute(
-            f"""UPDATE members SET display_name = ?
-                WHERE room_id = ? AND mxid = ? AND display_name != ?
-                AND {_FALLBACK_MEMBER_NAME}""",
-            (display_name, room_id, mxid, display_name),
-        )
-        self._conn.commit()
-        return cur.rowcount > 0
 
     def get_search_room_names(self) -> list[tuple[str, str]]:
         rows = self._conn.execute(
